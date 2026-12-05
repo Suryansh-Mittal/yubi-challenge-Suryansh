@@ -16,6 +16,7 @@ bond-engine = "bond_engine.cli:main"
 dev = [
     "pytest==8.4.2",
     "hypothesis==6.140.2",
+    "QuantLib==1.44",
 ]
 
 [build-system]

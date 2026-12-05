@@ -178,6 +178,22 @@ Z-spread round trip and monotonicity · zero spread at the curve price · curve 
 curve · vectorised payment dates equal the scalar calendar · determinism under shuffling, blocking
 and multiprocessing · invalid input rejected with a clear error.
 
+**QuantLib cross-check** (`tests/test_quantlib.py`, QuantLib 1.44, a hash-pinned test dependency).
+Seeded random bonds (1-30y, every frequency, coupons 0-15%, yields -1%..20%) are priced by both
+the engine and QuantLib, an independent C++ library:
+
+| Quantity | Conventions | Tolerance |
+|---|---|---|
+| Accrued interest | all 7 day counts | 1e-9 per 100 |
+| Clean / dirty price, YTM | 30/360, 30E/360, ACT/ACT ICMA | 1e-9 per 100 (YTM in price terms) |
+| Macaulay / modified duration, convexity, DV01 | same | 1e-10 relative (DV01 1e-9) |
+| Curve price, Z-spread, curve DV01 | weekend-adjusted pay dates, linear zero curve | 1e-9, 1e-10, 1e-6 relative |
+
+One convention differs by design: the engine pays a fixed `face * rate / f` coupon each regular
+period, while QuantLib pays `rate * DCF(period)`. The two agree wherever a regular period's DCF is
+exactly 1/f. For ACT/360, ACT/365F, ACT/ACT ISDA and 30/360 US, the accrued comparison rescales
+QuantLib's amount to a 1/f period, which still checks every day counter against QuantLib's.
+
 Run `HYPOTHESIS_PROFILE=ci make test` for 4x more examples per property.
 
 ## Limits and assumptions
