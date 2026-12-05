@@ -4,7 +4,7 @@
 **Candidate Name:** Suryansh Mittal  
 **Institution & Roll Identifier:** VIT-AP University | 23BCE8732  
 **GitHub Repository Link:** https://github.com/Suryansh-Mittal/yubi-challenge-Suryansh  
-**Target Commit Hash:** `d10edf4c5ec4c650c830ae22fa8730df58bb38d2` (code; later commits edit only this file)
+**Target Commit Hash:** `86c0bb4d947f9572750def0706eebf84a50d553f` (code; later commits edit only this file)
 
 ## 1. Problem Definition
 A deterministic, high-throughput pricer for fixed-rate bonds: term sheets + quotes in; accrued interest, clean/dirty price, YTM and risk out, under real day-count, calendar, stub and end-of-month conventions. I read "price elasticity of demand" as **price sensitivity to yield**: Macaulay/modified duration, convexity, DV01, cross-checked by bump-and-reprice effective duration/convexity.
