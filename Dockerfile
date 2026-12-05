@@ -1,8 +1,8 @@
 # Production container for the bond pricing engine.
 # Plain Dockerfile (no BuildKit-only syntax) so it builds with any Docker engine.
-# Python is pinned to an exact patch release; dependencies come from the frozen,
+# Python is pinned to an exact patch release AND image digest; dependencies come from the frozen,
 # hash-pinned requirements.lock.
-FROM python:3.11.14-slim-bookworm
+FROM python:3.11.14-slim-bookworm@sha256:65a93d69fa75478d554f4ad27c85c1e69fa184956261b4301ebaf6dbb0a3543d
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

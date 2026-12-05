@@ -63,7 +63,7 @@ docker-test: docker-build
 
 .venv/.installed: requirements.lock pyproject.toml
 ifeq ($(MODE),uv)
-	uv venv --quiet --python 3.11 .venv
+	uv venv --quiet --allow-existing --python 3.11 .venv
 	uv pip install --quiet --python .venv/bin/python --require-hashes -r requirements.lock
 else
 	$(PYTHON) -m venv .venv

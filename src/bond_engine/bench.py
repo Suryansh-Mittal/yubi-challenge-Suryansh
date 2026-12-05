@@ -29,6 +29,20 @@ from .risk import risk_matrix
 SIZES = [int(x) for x in os.environ.get("BENCH_SIZES", "10000,100000,1000000").split(",")]
 WORKERS = int(os.environ.get("BENCH_WORKERS", "0")) or (os.cpu_count() or 1)
 NAIVE_N = 2000  # naive loop is timed on a sample and reported per bond
+REPEATS = int(os.environ.get("BENCH_REPEATS", "5"))
+
+
+def stat(samples):
+    """Median and inter-quartile range of repeated throughput measurements (bonds/s)."""
+    a = np.asarray(samples, dtype=float)
+    q1, med, q3 = np.percentile(a, [25, 50, 75])
+    return {"median": round(float(med)), "iqr": [round(float(q1)), round(float(q3))],
+            "cv_pct": round(float(a.std(ddof=1) / a.mean() * 100), 1) if len(a) > 1 else 0.0,
+            "runs": len(a)}
+
+
+def fmt(st):
+    return f"{st['median']:,} (IQR {st['iqr'][0]:,}-{st['iqr'][1]:,})"
 
 
 def env() -> dict:
@@ -74,13 +88,20 @@ def main() -> None:
         (terms, yq), t_gen = timed(universe, n)
         row = {"n": n, "gen_s": round(t_gen, 2)}
         modes = [1, WORKERS] if n <= 100_000 and WORKERS > 1 else [WORKERS]
+        reps = REPEATS if n <= 100_000 else max(3, REPEATS // 2)
         res = None
         for w in modes:
-            res, dt = timed(price_batch, terms, yq, workers=w)
-            row[f"e2e_yield_w{w}_bps"] = round(n / dt)
+            samples = []
+            for _ in range(reps):
+                res, dt = timed(price_batch, terms, yq, workers=w)
+                samples.append(n / dt)
+            row[f"e2e_yield_w{w}_bps"] = stat(samples)
         pq = [MarketQuote(t.bond_id, trade_date=DEFAULT_AS_OF, clean_price=c) for t, c in zip(terms, res.clean)]
-        res_p, dt = timed(price_batch, terms, pq, workers=WORKERS)
-        row[f"e2e_price_w{WORKERS}_bps"] = round(n / dt)
+        samples = []
+        for _ in range(reps):
+            res_p, dt = timed(price_batch, terms, pq, workers=WORKERS)
+            samples.append(n / dt)
+        row[f"e2e_price_w{WORKERS}_bps"] = stat(samples)
         it = res_p.iterations[np.array([s == "OK" for s in res_p.status])]
         row["ytm_iter"] = {"mean": round(float(it.mean()), 3), "p50": int(np.percentile(it, 50)),
                            "p99": int(np.percentile(it, 99, method="higher")), "max": int(it.max())}
@@ -91,11 +112,14 @@ def main() -> None:
         compiled = sorted((b for b in compiled if b is not None), key=lambda b: b.n_flows)
         blocks = [pack(compiled[s:e]) for s, e in make_blocks([b.n_flows for b in compiled])]
         targets = [price_from_yield_matrix(cf, tt, f, np.full(len(f), 0.07)) for cf, tt, f in blocks]
-        t = time.perf_counter()
-        for (cf, tt, f), tg in zip(blocks, targets):
-            y, _, _ = solve_yield_matrix(cf, tt, f, tg)
-            risk_matrix(cf, tt, f, y)
-        row["kernel_vectorised_bps"] = round(len(compiled) / (time.perf_counter() - t))
+        samples = []
+        for _ in range(reps):
+            t = time.perf_counter()
+            for (cf, tt, f), tg in zip(blocks, targets):
+                y, _, _ = solve_yield_matrix(cf, tt, f, tg)
+                risk_matrix(cf, tt, f, y)
+            samples.append(len(compiled) / (time.perf_counter() - t))
+        row["kernel_vectorised_bps"] = stat(samples)
         if n == SIZES[0]:
             sample = compiled[:: max(1, len(compiled) // NAIVE_N)][:NAIVE_N]
             singles = [pack([b]) for b in sample]
@@ -125,15 +149,16 @@ def main() -> None:
     dest = Path(os.environ.get("BENCH_OUT", "out")) / "bench_results.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(out, indent=2) + "\n")
-    print("\n| N | e2e yield-quotes 1 core | e2e yield-quotes all cores | e2e price-quotes (YTM solve) all cores "
+    print(f"\nthroughput in bonds/s, median of {REPEATS} runs (1M: {max(3, REPEATS // 2)}), IQR in brackets")
+    print("| N | e2e yield-quotes 1 core | e2e yield-quotes all cores | e2e price-quotes (YTM solve) all cores "
           "| kernel vectorised | YTM iters mean/p99/max |")
     print("|---|---|---|---|---|---|")
     for r in out["runs"]:
-        one = r.get("e2e_yield_w1_bps", "-")
-        allc = r.get(f"e2e_yield_w{WORKERS}_bps", "-")
+        one = r.get("e2e_yield_w1_bps")
         it = r["ytm_iter"]
-        print(f"| {r['n']:,} | {one if one == '-' else f'{one:,}'} | {allc:,} | {r[f'e2e_price_w{WORKERS}_bps']:,} "
-              f"| {r['kernel_vectorised_bps']:,} | {it['mean']}/{it['p99']}/{it['max']} |")
+        print(f"| {r['n']:,} | {fmt(one) if one else '-'} | {fmt(r[f'e2e_yield_w{WORKERS}_bps'])} "
+              f"| {fmt(r[f'e2e_price_w{WORKERS}_bps'])} | {fmt(r['kernel_vectorised_bps'])} "
+              f"| {it['mean']}/{it['p99']}/{it['max']} |")
     r0 = out["runs"][0]
     if "kernel_naive_loop_bps" in r0:
         print(f"\nnaive per-bond loop (kernel, N=1 calls): {r0['kernel_naive_loop_bps']:,} bonds/s; "
