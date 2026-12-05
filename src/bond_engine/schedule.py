@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import calendar as _stdcal
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from datetime import date
 from fractions import Fraction
 from typing import List, Optional
@@ -35,9 +36,16 @@ VALID_FREQUENCIES = (1, 2, 4, 12)
 
 
 def is_end_of_month(d: date) -> bool:
-    return d.day == _stdcal.monthrange(d.year, d.month)[1]
+    return d.day == days_in_month(d.year, d.month)
 
 
+def days_in_month(y: int, m: int) -> int:
+    if m == 2:
+        return 29 if (y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)) else 28
+    return 30 if m in (4, 6, 9, 11) else 31
+
+
+@lru_cache(maxsize=1 << 17)
 def add_months(d: date, months: int, eom: bool = False) -> date:
     """Shift ``d`` by ``months`` calendar months, clamping the day to the month length.
 
@@ -48,8 +56,8 @@ def add_months(d: date, months: int, eom: bool = False) -> date:
     m += 1
     if y < 1 or y > 9999:
         raise ValueError("date arithmetic out of range")
-    last = _stdcal.monthrange(y, m)[1]
-    day = last if (eom and is_end_of_month(d)) else min(d.day, last)
+    last = days_in_month(y, m)
+    day = last if (eom and d.day == days_in_month(d.year, d.month)) else min(d.day, last)
     return date(y, m, day)
 
 

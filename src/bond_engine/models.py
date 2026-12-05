@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Any, Mapping, Optional
 
 from .calendar import BusinessDayConvention, get_calendar
@@ -87,6 +88,10 @@ class TermSheet:
         get_calendar(self.calendar)
         if not isinstance(self.currency, str) or len(self.currency) != 3:
             raise ValueError(f"{self.bond_id}: currency must be a 3-letter code")
+        # exact rationals cached once (not dataclass fields: excluded from eq/repr)
+        object.__setattr__(self, "_face_q", Fraction(self.face))
+        object.__setattr__(self, "_coupon_per_unit_q",
+                           Fraction(self.face) * Fraction(self.coupon_rate) / int(self.frequency))
 
 
 @dataclass(frozen=True)

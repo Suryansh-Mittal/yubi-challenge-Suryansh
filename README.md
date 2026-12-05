@@ -9,35 +9,59 @@ sensitivity to yield (Macaulay/modified duration, convexity, DV01, effective dur
 
 ```bash
 make run          # generate seeded sample data, price it, write out/ (about 10 s)
-make test         # 114 unit, edge-case and Hypothesis property tests
-make bench        # throughput / latency benchmarks -> bench/results.json (several minutes for 1M)
+make test         # unit, edge-case, adversarial-input and Hypothesis property tests
+make bench        # throughput / latency benchmarks -> bench/results.json (about 5 min incl. 1M bonds)
 
-# or fully containerised
+# or fully containerised (plain Dockerfile, any Docker engine)
 docker build -t bond-engine . && docker run --rm bond-engine
 make docker-run   # same, with results written to ./out on the host
 make docker-test  # test suite inside the container
 ```
 
-`make` uses [uv](https://docs.astral.sh/uv/) with the frozen `uv.lock` when it is installed;
-otherwise it builds `.venv` with Python 3.11 from the hash-pinned `requirements.lock`. Every
-dependency is pinned with `==`. No network access is needed at runtime.
+`make` picks the first available toolchain: **uv** (frozen `uv.lock`; uv fetches Python 3.11 if
+needed), else **python3.11** (`.venv` from the hash-pinned `requirements.lock`), else **docker**.
+Every dependency is pinned with `==`. No network access is needed at runtime.
+
+## For evaluators: pricing your own data
+
+```bash
+# local
+uv run bond-engine price --terms terms.csv --quotes quotes.csv --out results.csv [--format jsonl] \
+    [--workers N] [--chunk ROWS] [--summary summary.json]
+# docker
+docker run --rm -v "$PWD/data:/data" bond-engine price \
+    --terms /data/terms.csv --quotes /data/quotes.csv --out /data/results.csv --summary /data/summary.json
+```
+
+* **Input.** CSV with a header row. Column names are case- and space-insensitive and a UTF-8 BOM is
+  fine. `terms.csv` needs `bond_id, face, coupon_rate, frequency, issue_date, maturity_date`; the
+  optional columns are `day_count, first_coupon_date, business_day_convention, calendar,
+  settlement_lag, currency, eom, stub`. `quotes.csv` needs `bond_id`, one of `trade_date` /
+  `settle_date`, and exactly one of `clean_price` (per 100 face) / `ytm` (a fraction: 0.0725 = 7.25%).
+  `coupon_rate` is a fraction too. `uv run bond-engine gen --universe out_of_sample --n 100` writes
+  example files.
+* **Output.** One row per quote, in quote order. `status` is `OK` or `ERROR`, and `error` gives the
+  file, line and reason. Prices and accrued interest are exact decimals per 100 face; `ytm` and the
+  risk measures are floats. JSONL output carries the same fields, typed.
+* **Robustness.** A malformed row (bad number or date, unknown day count, duplicate or unknown
+  `bond_id`, unreachable price, binary garbage) becomes an `ERROR` row and the batch continues.
+  Quotes are streamed in chunks (`--chunk`, default 200,000), so memory stays bounded for any file
+  size.
+* **Exit codes.** `0` means every row priced. `1` means the run finished but some rows are `ERROR`.
+  `2` means unusable input (missing file, missing required columns, duplicate header) or bad
+  arguments.
+* **Determinism.** Output bytes do not depend on `--workers`, `--chunk`, input order or machine
+  load.
 
 Other commands:
 
 ```bash
-# price your own files (CSV columns = TermSheet / MarketQuote field names)
-uv run bond-engine price --terms terms.csv --quotes quotes.csv --out results.csv
 # one bond, JSON out
 uv run bond-engine quote --preset IN_GSEC --coupon 0.0718 --issue 2023-07-24 \
     --maturity 2033-07-24 --settle 2026-12-07 --price 101.25
 # just the sample data
 uv run bond-engine gen --universe stress --n 1000 --out data/
 ```
-
-`make run` writes `out/data/*_{terms,quotes}.csv`, `out/results_<universe>.csv` and
-`out/summary.json` (counts, YTM iterations, risk ranges and a SHA-256 for each results file). It
-ends with a determinism self-check: it re-prices the in-sample file in shuffled order on one process
-and compares the result with the parallel run.
 
 ## Architecture and execution flow
 

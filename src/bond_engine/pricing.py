@@ -120,10 +120,11 @@ class CompiledBond:
 
     def cf_per100(self) -> np.ndarray:
         scale = Fraction(100) / Fraction(self.face)
-        out = np.full(self.n_flows, float(self.regular_coupon * scale), dtype=np.float64)
-        out[0] = float(self.first_coupon * scale)
-        last = self.first_coupon if self.n_flows == 1 else self.regular_coupon
-        out[-1] = float((last + Fraction(self.face)) * scale)
+        reg = self.regular_coupon * scale
+        out = np.full(self.n_flows, float(reg), dtype=np.float64)
+        first = self.first_coupon * scale
+        out[0] = float(first)
+        out[-1] = float((first if self.n_flows == 1 else reg) + 100)
         return out
 
     def times_array(self) -> np.ndarray:
@@ -148,7 +149,7 @@ def compile_bond(term: TermSheet, settle: date) -> CompiledBond:
     c = shape.locate(settle)
     cur = shape.period(c)
     elapsed = units_between(cur.start, settle, cur, dc, term.frequency, shape.roll_eom, term.maturity_date)
-    per_unit_coupon = Fraction(term.face) * Fraction(term.coupon_rate) / term.frequency
+    per_unit_coupon = term._coupon_per_unit_q
     return CompiledBond(
         bond_id=term.bond_id, settle=settle, frequency=term.frequency, face=term.face,
         n_flows=shape.n_periods - c, t0=cur.units - elapsed,

@@ -180,9 +180,18 @@ def _price_serial(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote],
     return out
 
 
+_SHARED: tuple = ()  # (terms, quotes) inherited by forked workers: no input pickling
+
+
 def _worker(args):
     terms, quotes, block_size = args
     return _price_serial(terms, quotes, block_size)
+
+
+def _worker_shared(args):
+    s, e, block_size = args
+    terms, quotes = _SHARED
+    return _price_serial(terms[s:e], quotes[s:e], block_size)
 
 
 def price_batch(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote], workers: int = 1,
@@ -191,19 +200,28 @@ def price_batch(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote], worke
 
     Output is always in input order and independent of ``workers``/``block_size``.
     """
+    global _SHARED
     terms, quotes = list(terms), list(quotes)
     if len(terms) != len(quotes):
         raise ValueError("terms and quotes must have the same length")
     if workers <= 0:
         workers = os.cpu_count() or 1
     n = len(terms)
-    if workers == 1 or n < 2 * block_size:
+    if workers == 1 or n < 2 * min(block_size, 1024):
         return _price_serial(terms, quotes, block_size)
-    chunk = chunk_size or max(block_size, -(-n // (workers * 4)))
-    jobs = [(terms[s:s + chunk], quotes[s:s + chunk], block_size) for s in range(0, n, chunk)]
-    ctx = mp.get_context("fork" if sys.platform.startswith("linux") else "spawn")
-    with ctx.Pool(workers) as pool:
-        parts = pool.map(_worker, jobs, chunksize=1)  # map preserves job order
+    chunk = chunk_size or max(256, -(-n // (workers * 4)))
+    ranges = [(s, min(n, s + chunk)) for s in range(0, n, chunk)]
+    if "fork" in mp.get_all_start_methods() and sys.platform.startswith("linux"):
+        _SHARED = (terms, quotes)
+        try:
+            with mp.get_context("fork").Pool(workers) as pool:
+                parts = pool.map(_worker_shared, [(s, e, block_size) for s, e in ranges], chunksize=1)
+        finally:
+            _SHARED = ()
+    else:  # spawn (macOS / Windows): ship the slices
+        with mp.get_context("spawn").Pool(workers) as pool:
+            parts = pool.map(_worker, [(terms[s:e], quotes[s:e], block_size) for s, e in ranges],
+                             chunksize=1)
     return BatchResult.concat(parts)
 
 
