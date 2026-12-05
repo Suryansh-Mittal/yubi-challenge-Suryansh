@@ -12,10 +12,10 @@
   "runs": [
     {
       "n": 10000,
-      "gen_s": 0.55,
-      "e2e_yield_w1_bps": 14530,
-      "e2e_yield_w4_bps": 34981,
-      "e2e_price_w4_bps": 29553,
+      "gen_s": 0.54,
+      "e2e_yield_w1_bps": 12786,
+      "e2e_yield_w4_bps": 31590,
+      "e2e_price_w4_bps": 23153,
       "ytm_iter": {
         "mean": 5.019,
         "p50": 5,
@@ -23,23 +23,23 @@
         "max": 8
       },
       "errors": 0,
-      "kernel_vectorised_bps": 75586,
-      "kernel_naive_loop_bps": 1840,
+      "kernel_vectorised_bps": 87458,
+      "kernel_naive_loop_bps": 2220,
       "kernel_latency_us": {
-        "p50": 428.6,
-        "p99": 1717.3
+        "p50": 413.3,
+        "p99": 1259.1
       },
       "e2e_single_bond_latency_us": {
-        "p50": 599.0,
-        "p99": 2247.1
+        "p50": 588.6,
+        "p99": 1673.1
       }
     },
     {
       "n": 100000,
-      "gen_s": 6.08,
-      "e2e_yield_w1_bps": 12320,
-      "e2e_yield_w4_bps": 36808,
-      "e2e_price_w4_bps": 31777,
+      "gen_s": 6.28,
+      "e2e_yield_w1_bps": 13035,
+      "e2e_yield_w4_bps": 39626,
+      "e2e_price_w4_bps": 37302,
       "ytm_iter": {
         "mean": 5.03,
         "p50": 5,
@@ -47,7 +47,21 @@
         "max": 9
       },
       "errors": 0,
-      "kernel_vectorised_bps": 105378
+      "kernel_vectorised_bps": 115107
+    },
+    {
+      "n": 1000000,
+      "gen_s": 61.29,
+      "e2e_yield_w4_bps": 37959,
+      "e2e_price_w4_bps": 36841,
+      "ytm_iter": {
+        "mean": 5.035,
+        "p50": 5,
+        "p99": 8,
+        "max": 9
+      },
+      "errors": 0,
+      "kernel_vectorised_bps": 109528
     }
   ]
 }
