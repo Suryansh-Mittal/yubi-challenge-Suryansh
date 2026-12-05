@@ -61,15 +61,25 @@ class Period:
     is_stub: bool
 
 
-def _notional_units(start: date, end: date, tenor: int, eom: bool) -> Fraction:
-    """ICMA: number of notional regular periods in [start, end], counted backward from end."""
+def _months_between(a: date, b: date) -> int:
+    return (b.year * 12 + b.month) - (a.year * 12 + a.month)
+
+
+def _notional_units(start: date, end: date, tenor: int, eom: bool, anchor: date) -> Fraction:
+    """ICMA: number of notional regular periods in [start, end], counted backward from end.
+
+    Notional dates are rolled from ``anchor`` (the maturity) in whole tenors, exactly
+    like the real schedule, so they line up with it even when day-of-month was clamped
+    (e.g. maturity 31-May: 30-Nov, 31-May, not 30-Nov -> 30-May).
+    """
     if start >= end:
         return Fraction(0)
+    k0 = _months_between(end, anchor) // tenor
     units = Fraction(0)
-    k = 0
+    k = k0
     while True:
-        hi = add_months(end, -k * tenor, eom)
-        lo = add_months(end, -(k + 1) * tenor, eom)
+        hi = add_months(anchor, -k * tenor, eom)
+        lo = add_months(anchor, -(k + 1) * tenor, eom)
         if lo <= start:
             return units + Fraction((hi - start).days, (hi - lo).days)
         units += 1
@@ -83,26 +93,31 @@ def units_between(
     day_count: DayCount,
     frequency: int,
     eom: bool,
+    anchor: date,
 ) -> Fraction:
-    """Elapsed period-units from ``period.start`` to ``d`` (start <= d <= end)."""
+    """Elapsed period-units from ``period.start`` to ``d`` (start <= d <= end).
+
+    ``anchor`` is the maturity date the schedule was rolled back from.
+    """
     if not (period.start <= d <= period.end):
         raise ValueError(f"date {d} outside period {period.start}..{period.end}")
-    tenor = 12 // frequency
-    if day_count.needs_reference_period:
-        # elapsed = total - remaining, remaining measured on the notional grid ending at period.end
-        return period.units - _notional_units(d, period.end, tenor, eom)
     if not period.is_stub:
-        full = day_count.fraction(period.start, period.end)
-        return day_count.fraction(period.start, d) / full
+        # regular period: share of the period elapsed under the bond's day count
+        # (for ACT/ACT ICMA the period itself is the reference period -> days/days)
+        full = day_count.fraction(period.start, period.end, period.start, period.end, frequency)
+        return day_count.fraction(period.start, d, period.start, period.end, frequency) / full
+    if day_count.needs_reference_period:
+        tenor = 12 // frequency
+        return period.units - _notional_units(d, period.end, tenor, eom, anchor)
     return frequency * day_count.fraction(period.start, d)
 
 
 def _period_units(start: date, end: date, is_stub: bool, day_count: DayCount,
-                  frequency: int, eom: bool) -> Fraction:
+                  frequency: int, eom: bool, anchor: date) -> Fraction:
     if not is_stub:
         return Fraction(1)
     if day_count.needs_reference_period:
-        return _notional_units(start, end, 12 // frequency, eom)
+        return _notional_units(start, end, 12 // frequency, eom, anchor)
     return frequency * day_count.fraction(start, end)
 
 
@@ -161,11 +176,20 @@ def generate_schedule(
             stub_end = grid[0]
 
     dates = [stub_start] + grid
+    if not on_grid and len(dates) > 2 and \
+            _period_units(dates[0], dates[1], True, dc, frequency, use_eom, maturity_date) == 0:
+        # A stub that is non-empty in calendar days but zero under the day count
+        # (e.g. 30-Jan -> 31-Jan under 30/360) would pay nothing and have zero length:
+        # fold it into the next period as a long stub.
+        dates = [dates[0]] + dates[2:]
+
     periods: List[Period] = []
     for i in range(len(dates) - 1):
         s, e = dates[i], dates[i + 1]
         is_stub = (i == 0) and not on_grid
-        units = _period_units(s, e, is_stub, dc, frequency, use_eom)
+        units = _period_units(s, e, is_stub, dc, frequency, use_eom, maturity_date)
+        if units <= 0:
+            raise ValueError(f"degenerate period {s}..{e} under {dc.name}")
         pay = adjust(e, business_day_convention, calendar) if calendar is not None else e
         periods.append(Period(s, e, pay, units, is_stub))
     return periods
