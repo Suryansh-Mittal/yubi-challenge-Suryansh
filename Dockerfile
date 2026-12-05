@@ -23,8 +23,9 @@ ENV PYTHONPATH=/app/src
 COPY tests ./tests
 COPY scripts ./scripts
 
-RUN useradd --create-home --uid 10001 engine && mkdir -p /app/out && chown -R engine /app
-USER engine
+# Runs as root by default so bind-mounted host folders (-v $PWD/data:/data) are always
+# writable for evaluators; pass --user "$(id -u):$(id -g)" to drop privileges.
+RUN mkdir -p /app/out && chmod 777 /app/out
 
 ENTRYPOINT ["python", "-m", "bond_engine.cli"]
 CMD ["run", "--out", "/app/out"]

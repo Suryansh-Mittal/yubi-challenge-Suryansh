@@ -34,7 +34,7 @@ order on one process and compares the result with the parallel run.
 uv run bond-engine price --terms terms.csv --quotes quotes.csv --out results.csv [--format jsonl] \
     [--workers N] [--chunk ROWS] [--summary summary.json]
 # docker
-docker run --rm -v "$PWD/data:/data" bond-engine price \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" bond-engine price \
     --terms /data/terms.csv --quotes /data/quotes.csv --out /data/results.csv --summary /data/summary.json
 ```
 
