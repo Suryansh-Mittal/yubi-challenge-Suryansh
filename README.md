@@ -4,13 +4,15 @@ Yubi Engineering Campus Challenge, **Problem 1**. A deterministic, high-throughp
 fixed-rate bullet bonds: term-sheet conventions, day counts, business-day calendars, coupon schedules
 with stubs, accrued interest, clean/dirty price, price-to-yield and yield-to-price, and price
 sensitivity to yield (Macaulay/modified duration, convexity, DV01, effective duration/convexity).
+With a zero-coupon yield curve as market data it also gives the curve price, the Z-spread and the
+curve DV01.
 
 ## Run it
 
 ```bash
 make run          # generate seeded sample data, price it, write out/ (about 10 s)
 make test         # unit, edge-case, adversarial-input and Hypothesis property tests
-make bench        # throughput / latency benchmarks -> out/bench_results.json (about 5 min incl. 1M bonds)
+make bench        # throughput / latency benchmarks -> out/bench_results.json (about 10 min incl. 1M bonds, 5 repeats)
 
 # or fully containerised (plain Dockerfile, any Docker engine)
 docker build -t bond-engine . && docker run --rm bond-engine
@@ -23,6 +25,7 @@ make docker-test  # test suite inside the container
 `requirements.lock`; every dependency is pinned with `==`. No network access is needed at runtime.
 
 `make run` writes `out/data/*_{terms,quotes}.csv`, `out/results_<universe>.csv` and
+`out/data/curve.csv` (a seeded Nelson-Siegel zero curve, used for every run) and
 `out/summary.json` (counts, YTM iterations, risk ranges, top error reasons and a SHA-256 for each
 results file). It ends with a determinism self-check: it re-prices the in-sample file in shuffled
 order on one process and compares the result with the parallel run.
@@ -32,7 +35,7 @@ order on one process and compares the result with the parallel run.
 ```bash
 # local (any make target creates .venv first)
 .venv/bin/python -m bond_engine.cli price --terms terms.csv --quotes quotes.csv --out results.csv [--format jsonl] \
-    [--workers N] [--chunk ROWS] [--summary summary.json]
+    [--workers N] [--chunk ROWS] [--summary summary.json] [--curve curve.csv]
 # docker
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" bond-engine price \
     --terms /data/terms.csv --quotes /data/quotes.csv --out /data/results.csv --summary /data/summary.json
@@ -48,6 +51,13 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" bond-engine pric
 * **Output.** One row per quote, in quote order. `status` is `OK` or `ERROR`, and `error` gives the
   file, line and reason. Prices and accrued interest are exact decimals per 100 face; `ytm` and the
   risk measures are floats. JSONL output carries the same fields, typed.
+* **Yield curve (optional).** `--curve curve.csv` with columns `tenor_years, zero_rate`
+  (continuously compounded fractions, tenors strictly increasing). Rates are interpolated linearly
+  and held flat outside the pillars; time to each cash flow is ACT/365F from settlement to the
+  business-day-adjusted payment date. It fills `z_spread` (constant spread over the curve that
+  reprices the bond's dirty price), `curve_clean_price` (price at zero spread, per 100) and
+  `curve_dv01` (price change for a 1bp parallel curve shift). Without `--curve` these are blank.
+  A bad curve file exits with code `2`.
 * **Robustness.** A malformed row (bad number or date, unknown day count, duplicate or unknown
   `bond_id`, unreachable price, binary garbage) becomes an `ERROR` row and the batch continues.
   Quotes are streamed in chunks (`--chunk`, default 200,000), so memory stays bounded for any file
@@ -112,6 +122,7 @@ pipeline in a process pool, and concatenates the results in order.
 | `schedule.py` | Backward generation from maturity, short or long first stub, explicit first-coupon date, end-of-month rule, ICMA notional periods. `ScheduleShape` locates the current period without materialising the schedule |
 | `pricing.py` | Accrued interest, clean/dirty price, vectorised price and YTM solver, scalar API |
 | `risk.py` | Analytic and bump-and-reprice sensitivities |
+| `curve.py` | Zero curve (CSV, interpolation, parallel shift), vectorised curve PV, Z-spread solver, curve DV01 |
 | `batch.py` | Bucketing, blocking, multiprocessing, error rows |
 | `datagen.py` | Seeded `in_sample` / `out_of_sample` / `stress` universes |
 | `io.py`, `cli.py` | CSV/JSON in and out, entry points |
@@ -131,6 +142,9 @@ pipeline in a process pool, and concatenates the results in order.
   holds exactly.
 * **Accrual vs payment dates.** Accrual uses unadjusted dates and payment dates are business-day
   adjusted, which is the standard for fixed-rate bonds.
+* **Curve pricing.** `P(s) = sum CF_k exp(-(z(tau_k) + s) tau_k)`. The Z-spread is the `s` with
+  `P(s)` equal to the market dirty price, solved with the same safeguarded vectorised Newton as the
+  YTM (bracket -100%..500%, tol 1e-12). Curve DV01 = `sum tau_k PV_k * 1e-4`.
 * **Price elasticity of demand** is read as price sensitivity to yield: duration, convexity and DV01.
 
 ## Determinism
@@ -160,7 +174,9 @@ price -> yield -> price round trip < 1e-9 per 100 · dirty = clean + accrued exa
 decreasing in yield · convexity > 0 · accrued = 0 on coupon dates and <= one coupon · par on a coupon
 date at y = coupon · zero-coupon closed form · undiscounted flows = face + sum of coupons · analytic vs
 bump duration and convexity · Macaulay <= maturity · O(1) schedule equals a naive reference schedule ·
-determinism under shuffling, blocking and multiprocessing · invalid input rejected with a clear error.
+Z-spread round trip and monotonicity · zero spread at the curve price · curve DV01 vs a bumped
+curve · vectorised payment dates equal the scalar calendar · determinism under shuffling, blocking
+and multiprocessing · invalid input rejected with a clear error.
 
 Run `HYPOTHESIS_PROFILE=ci make test` for 4x more examples per property.
 
