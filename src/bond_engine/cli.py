@@ -19,10 +19,11 @@ from decimal import Decimal
 from pathlib import Path
 
 from . import __version__
-from .batch import RISK_FIELDS, price_batch
+from .batch import RISK_FIELDS, price_batch, price_with_errors
 from .datagen import DEFAULT_AS_OF, UNIVERSES, generate
-from .io import (read_quotes, read_terms, summary, write_json, write_quotes,
-                 write_results, write_terms)
+from .io import (InputFileError, ResultWriter, Summary, iter_quotes, iter_terms,
+                 read_quotes, read_terms, summary, write_json, write_quotes, write_results,
+                 write_terms)
 from .models import PRESETS, MarketQuote, TermSheet, from_preset
 
 
@@ -105,21 +106,55 @@ def cmd_gen(a) -> int:
 
 
 def cmd_price(a) -> int:
-    terms, quotes = read_terms(a.terms), read_quotes(a.quotes)
-    by_id = {t.bond_id: t for t in terms}
-    missing = [q.bond_id for q in quotes if q.bond_id not in by_id]
-    if missing:
-        print(f"error: quotes reference unknown bonds: {missing[:5]}", file=sys.stderr)
-        return 2
+    """Stream quotes in chunks of ``--chunk`` rows: memory stays bounded for any file size.
+
+    Exit codes: 0 = every row priced, 1 = finished but some rows are ERROR rows,
+    2 = unusable input (missing file / required columns) or bad arguments.
+    """
     t0 = time.perf_counter()
-    res = price_batch([by_id[q.bond_id] for q in quotes], quotes, workers=_workers(a.workers))
-    dt = time.perf_counter() - t0
-    write_results(a.out, res)
-    s = summary(res)
+    terms: dict = {}
+    term_errors: dict = {}
+    for r in iter_terms(a.terms):
+        if not r.bond_id:
+            continue  # nothing can reference an id-less row
+        if r.bond_id in terms or r.bond_id in term_errors:
+            terms.pop(r.bond_id, None)
+            term_errors[r.bond_id] = f"duplicate bond_id {r.bond_id!r} in {a.terms} (line {r.line})"
+        elif r.value is None:
+            term_errors[r.bond_id] = f"invalid term sheet ({a.terms}:{r.line}): {r.error}"
+        else:
+            terms[r.bond_id] = r.value
+    summ = Summary()
+    workers = _workers(a.workers)
+    with ResultWriter(a.out, a.format) as w:
+        chunk = []
+
+        def flush():
+            res = price_with_errors(chunk, workers=workers)
+            w.write(res)
+            summ.update(res)
+            chunk.clear()
+
+        for r in iter_quotes(a.quotes):
+            if r.value is None:
+                chunk.append((r.bond_id, None, None, f"invalid quote ({a.quotes}:{r.line}): {r.error}"))
+            elif r.bond_id in term_errors:
+                chunk.append((r.bond_id, None, r.value, term_errors[r.bond_id]))
+            elif r.bond_id not in terms:
+                chunk.append((r.bond_id, None, r.value, f"unknown bond_id {r.bond_id!r} (not in {a.terms})"))
+            else:
+                chunk.append((r.bond_id, terms[r.bond_id], r.value, ""))
+            if len(chunk) >= a.chunk:
+                flush()
+        if chunk:
+            flush()
+    s = summ.to_dict()
+    s["elapsed_s"] = round(time.perf_counter() - t0, 3)
     if a.summary:
         write_json(a.summary, s)
     print(json.dumps(s, indent=2, sort_keys=True))
-    print(f"priced {len(res)} bonds in {dt:.2f}s -> {a.out}", file=sys.stderr)
+    print(f"priced {s['bonds']} quotes ({s['errors']} errors) in {s['elapsed_s']:.2f}s -> {a.out}",
+          file=sys.stderr)
     return 0 if s["errors"] == 0 else 1
 
 
@@ -174,7 +209,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--quotes", required=True)
     pr.add_argument("--out", default="results.csv")
     pr.add_argument("--summary", help="optional JSON summary path")
-    pr.add_argument("--workers", type=int, default=0)
+    pr.add_argument("--workers", type=int, default=0, help="processes; 0 = auto (results identical)")
+    pr.add_argument("--format", choices=["csv", "jsonl"], default="csv")
+    pr.add_argument("--chunk", type=int, default=200_000, help="quotes per streamed chunk")
     pr.set_defaults(fn=cmd_price)
 
     q = sub.add_parser("quote", help="price one bond, print JSON")
@@ -199,9 +236,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "chunk", 1) < 1 or getattr(args, "n", 1) < 0:
+        print("error: --chunk must be >= 1 and --n >= 0", file=sys.stderr)
+        return 2
     try:
         return args.fn(args)
-    except ValueError as exc:
+    except (InputFileError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

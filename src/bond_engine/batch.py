@@ -34,7 +34,7 @@ from .pricing import (PRICE_QUANTUM, CompiledBond, compile_bond, float_to_decima
                       pack, settlement_date, solve_yield_matrix)
 from .risk import risk_matrix
 
-__all__ = ["BatchResult", "price_batch", "compile_all", "blocks", "RISK_FIELDS"]
+__all__ = ["BatchResult", "price_batch", "price_with_errors", "compile_all", "blocks", "RISK_FIELDS"]
 
 RISK_FIELDS = ("macaulay", "modified", "convexity", "dv01", "effective_duration", "effective_convexity")
 DEFAULT_BLOCK = 4096      # max rows per kernel call
@@ -115,6 +115,9 @@ def compile_all(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote]):
         except (ValueError, ArithmeticError) as exc:
             compiled.append(None)
             errors.append(str(exc))
+        except Exception as exc:  # defensive: one hostile row must never kill a batch
+            compiled.append(None)
+            errors.append(f"{t.bond_id}: internal error {type(exc).__name__}: {exc}")
     return compiled, errors
 
 
@@ -202,3 +205,37 @@ def price_batch(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote], worke
     with ctx.Pool(workers) as pool:
         parts = pool.map(_worker, jobs, chunksize=1)  # map preserves job order
     return BatchResult.concat(parts)
+
+
+def price_with_errors(items: Sequence[tuple], workers: int = 1,
+                      block_size: int = DEFAULT_BLOCK) -> BatchResult:
+    """Price a mixed list of ``(bond_id, term_or_None, quote_or_None, error)`` items.
+
+    Items that already failed parsing/lookup become ERROR rows; the rest are priced.
+    Output order equals input order.
+    """
+    n = len(items)
+    good = [i for i, it in enumerate(items) if it[1] is not None and it[2] is not None]
+    priced = price_batch([items[i][1] for i in good], [items[i][2] for i in good],
+                         workers=workers, block_size=block_size)
+    if len(good) == n:
+        return priced
+    out = BatchResult.empty(n)
+    for i, (bid, t, q, err) in enumerate(items):
+        out.bond_id[i] = bid
+        out.error[i] = err
+        if q is not None:
+            out.quote_type[i] = "price" if q.clean_price is not None else "yield"
+    for k, i in enumerate(good):
+        out.bond_id[i] = priced.bond_id[k]
+        out.settle[i] = priced.settle[k]
+        out.quote_type[i] = priced.quote_type[k]
+        out.ytm[i] = priced.ytm[k]
+        out.clean[i], out.accrued[i], out.dirty[i] = priced.clean[k], priced.accrued[k], priced.dirty[k]
+        out.accrued_amount[i] = priced.accrued_amount[k]
+        for f in RISK_FIELDS:
+            out.risk[f][i] = priced.risk[f][k]
+        out.iterations[i] = priced.iterations[k]
+        out.status[i] = priced.status[k]
+        out.error[i] = priced.error[k]
+    return out
