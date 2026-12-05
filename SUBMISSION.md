@@ -1,7 +1,7 @@
 # Problem 1 – High-Precision Bond Pricing Engine
 
 **Suryansh Mittal** · VIT-AP University | 23BCE8732
-**Repo:** https://github.com/Suryansh-Mittal/yubi-challenge-suryansh-mittal · **Commit SHA:** `__SHA__`
+**Repo:** https://github.com/Suryansh-Mittal/yubi-challenge-Suryansh · **Commit SHA:** `__SHA__`
 
 ## 1. Problem Definition
 A deterministic, high-throughput pricer for fixed-rate bonds: term sheets + quotes in; accrued interest, clean/dirty price, YTM and risk out, under real day-count, calendar, stub and end-of-month conventions. I read "price elasticity of demand" as **price sensitivity to yield**: Macaulay/modified duration, convexity, DV01, cross-checked by bump-and-reprice effective duration/convexity.
