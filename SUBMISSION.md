@@ -47,7 +47,7 @@ Naive per-bond loop 2.0k/s (p50 447 µs, p99 1.6 ms). `make run` (27k bonds) ~10
 Bottleneck: per-bond compile in Python (`Fraction` arithmetic), not the kernel (~105k/s vs 11k/s end to end). At 10M bonds, objects and pickling dominate. Remedies: cache `CompiledBond` per (bond, settle); Numba compile with integer days; Arrow I/O; sharding (rows are independent).
 
 ## 8. AI Assistance Audit Log
-**Tools:** Claude Code (Claude Opus 5.5) wrote the code. **My role:** I wrote the spec given to the AI (architecture, the yield-sensitivity reading, every invariant, determinism and benchmark mandates), set the test-first order with Hypothesis and a running AI-bug log, and directed the audit and hardening passes. I caught the AI's bugs through those invariants, not by reading code:
+**Tools:** Claude Code (Claude Opus 5.5) wrote the code. **My role:** I wrote the AI's spec (architecture, the yield-sensitivity reading, every invariant, determinism and benchmark mandates), set the test-first order with Hypothesis and an AI-bug log, and directed the audit and hardening passes. I caught the AI's bugs through those invariants, not by reading code:
 
 | Category | Bug the AI introduced | How I caught it | Fix |
 |---|---|---|---|
