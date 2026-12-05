@@ -22,6 +22,11 @@ make docker-test  # test suite inside the container
 needed), else **python3.11** (`.venv` from the hash-pinned `requirements.lock`), else **docker**.
 Every dependency is pinned with `==`. No network access is needed at runtime.
 
+`make run` writes `out/data/*_{terms,quotes}.csv`, `out/results_<universe>.csv` and
+`out/summary.json` (counts, YTM iterations, risk ranges, top error reasons and a SHA-256 for each
+results file). It ends with a determinism self-check: it re-prices the in-sample file in shuffled
+order on one process and compares the result with the parallel run.
+
 ## For evaluators: pricing your own data
 
 ```bash
