@@ -141,7 +141,7 @@ The same input gives byte-identical output whatever the input order, block size 
    which is strictly sequential. `ndarray.sum` is not, because its pairwise grouping changes with
    the padded width. Padding cells are exact zeros.
 2. Solver state (bracket, iterate, stopping) is per row, and so is the starting point
-   (see `AI_LOG.md` #1).
+   (see SUBMISSION.md section 8, determinism bug).
 3. Money values go through `Fraction` to a single `Decimal` rounding. Floats are written with fixed
    formats. The seeded data generator uses `PCG64`.
 

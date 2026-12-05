@@ -261,7 +261,7 @@ def solve_yield_matrix(cf, tt, freq, target, tol: float = YTM_TOL, max_iter: int
         newton_step = np.abs(y_newton - y)
         # A Newton step below tolerance is accepted even if it lands on the bracket edge:
         # once the step underflows, y_newton == y == lo (or hi) and a strict bracket test
-        # would wrongly fall back to bisection (see AI_LOG #4).
+        # would wrongly fall back to bisection (SUBMISSION.md section 8, numerical bug).
         tiny = np.isfinite(y_newton) & (newton_step <= tol)
         ok = tiny | (np.isfinite(y_newton) & (y_newton > lo) & (y_newton < hi))
         y_new = np.where(ok, y_newton, 0.5 * (lo + hi))

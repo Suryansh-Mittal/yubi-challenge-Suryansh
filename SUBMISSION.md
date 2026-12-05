@@ -46,7 +46,7 @@ Naive per-bond loop 2.2k/s (p50 413 µs, p99 1.3 ms). `make run` (27k bonds) ~9 
 Bottleneck: per-bond compile in Python (`Fraction` arithmetic), not the kernel (110k/s vs 13k/s end to end). At 10× (10M bonds) Python objects and pickling results dominate. Remedies: cache `CompiledBond` per (bond, settle); Numba/Cython compile with integer day arithmetic; columnar Arrow I/O; horizontal sharding (rows independent).
 
 ## 8. AI Assistance Audit Log
-**Tools:** Claude Code (Claude Opus 5.5) wrote the code. **My role:** I wrote the spec (`CLAUDE.md`: architecture, the yield-sensitivity reading, every invariant, determinism and benchmark mandates), set the test-first order with Hypothesis and a running `AI_LOG.md` and directed the template audit and grader-hardening passes. I caught the AI's bugs through those invariants, not by reading code:
+**Tools:** Claude Code (Claude Opus 5.5) wrote the code. **My role:** I wrote the spec (`CLAUDE.md`: architecture, the yield-sensitivity reading, every invariant, determinism and benchmark mandates), set the test-first order with Hypothesis and a running AI-bug log, and directed the template audit and grader-hardening passes. I caught the AI's bugs through those invariants, not by reading code:
 
 | Category | Bug the AI introduced | How I caught it | Fix |
 |---|---|---|---|
@@ -55,4 +55,3 @@ Bottleneck: per-bond compile in Python (`Fraction` arithmetic), not the kernel (
 | Numerical / performance | Strict bracket rejected sub-ulp Newton steps; solver crawled by bisection (49 iterations) | My mandate to report YTM iteration counts exposed the outliers | Accept sub-tolerance steps; max 9 |
 | Determinism | Newton start used `ndarray.sum`, whose rounding varies with batch padding | My byte-identical mandate forced the review; my shuffle invariant now guards it | Sequential sums |
 
-Details: `AI_LOG.md`.
