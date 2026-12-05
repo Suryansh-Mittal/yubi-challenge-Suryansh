@@ -58,7 +58,7 @@ def test_price_yield_price_round_trip(bs, y):
     assert ok[0], (ts, settle, y)
     p1 = price_from_yield_matrix(cf, tt, f, ys)
     assert abs(p1[0] - p0[0]) < 1e-9 * max(1.0, p0[0] / 100.0)
-    assert it[0] <= 50
+    assert it[0] <= 20  # safeguarded Newton: quadratic convergence, no bisection crawl
 
 
 @given(bond_and_settle(), yields)

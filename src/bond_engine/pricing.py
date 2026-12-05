@@ -29,14 +29,14 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from fractions import Fraction
-from typing import List, Sequence, Tuple
+from typing import Sequence, Tuple
 
 import numpy as np
 
-from .calendar import get_calendar
+from .calendar import adjust, get_calendar
 from .daycount import get_day_count
 from .models import TermSheet
-from .schedule import Period, generate_schedule, is_end_of_month, units_between
+from .schedule import ScheduleShape, schedule_shape, units_between
 
 __all__ = [
     "CompiledBond",
@@ -80,27 +80,60 @@ def settlement_date(term: TermSheet, trade_date: date) -> date:
 
 @dataclass(frozen=True)
 class CompiledBond:
+    """Everything the numeric kernel needs about one bond at one settlement date.
+
+    Future flows are ``n_flows`` coupons at period-unit times ``t0, t0+1, ..., t0+n-1``
+    (only the first remaining period can be a stub) with the face paid with the last.
+    """
+
     bond_id: str
     settle: date
     frequency: int
     face: Decimal
-    pay_dates: Tuple[date, ...]           # adjusted payment dates of future flows
-    amounts: Tuple[Fraction, ...]         # exact future cash flows (currency units)
-    times: Tuple[Fraction, ...]           # period units from settlement
+    n_flows: int
+    t0: Fraction                          # period units from settlement to the next coupon
+    first_coupon: Fraction                # next coupon amount (currency units)
+    regular_coupon: Fraction              # every later coupon amount
     accrued_amount: Fraction              # exact accrued interest (currency units)
     accrual_fraction: Fraction            # elapsed share of the current coupon period
-    current_coupon: Fraction              # coupon paid at the end of the current period
+    current_index: int                    # index of the current period in the schedule
+    shape: ScheduleShape
+
+    @property
+    def current_coupon(self) -> Fraction:
+        return self.first_coupon
 
     @property
     def accrued_per100(self) -> Decimal:
         return frac_to_decimal(self.accrued_amount * 100 / Fraction(self.face))
 
+    @property
+    def amounts(self) -> Tuple[Fraction, ...]:
+        """Exact future cash flows (coupon, ..., coupon + face)."""
+        a = [self.first_coupon] + [self.regular_coupon] * (self.n_flows - 1)
+        a[-1] += Fraction(self.face)
+        return tuple(a)
+
+    @property
+    def times(self) -> Tuple[Fraction, ...]:
+        return tuple(self.t0 + k for k in range(self.n_flows))
+
     def cf_per100(self) -> np.ndarray:
         scale = Fraction(100) / Fraction(self.face)
-        return np.array([float(a * scale) for a in self.amounts], dtype=np.float64)
+        out = np.full(self.n_flows, float(self.regular_coupon * scale), dtype=np.float64)
+        out[0] = float(self.first_coupon * scale)
+        last = self.first_coupon if self.n_flows == 1 else self.regular_coupon
+        out[-1] = float((last + Fraction(self.face)) * scale)
+        return out
 
     def times_array(self) -> np.ndarray:
-        return np.array([float(t) for t in self.times], dtype=np.float64)
+        return float(self.t0) + np.arange(self.n_flows, dtype=np.float64)
+
+    def pay_dates(self, term: TermSheet) -> Tuple[date, ...]:
+        """Business-day-adjusted payment dates of the future flows (for cash-flow reports)."""
+        cal = get_calendar(term.calendar)
+        return tuple(adjust(self.shape.period(i).end, term.business_day_convention, cal)
+                     for i in range(self.current_index, self.shape.n_periods))
 
 
 def compile_bond(term: TermSheet, settle: date) -> CompiledBond:
@@ -109,36 +142,19 @@ def compile_bond(term: TermSheet, settle: date) -> CompiledBond:
     if settle >= term.maturity_date:
         raise ValueError(f"{term.bond_id}: settlement {settle} is on/after maturity {term.maturity_date}")
     dc = get_day_count(term.day_count)
-    periods: List[Period] = generate_schedule(
-        term.issue_date, term.maturity_date, term.frequency, dc,
-        first_coupon_date=term.first_coupon_date, stub=term.stub, eom=term.eom,
-        calendar=get_calendar(term.calendar), business_day_convention=term.business_day_convention,
-    )
-    use_eom = term.eom and is_end_of_month(term.maturity_date)
+    shape = schedule_shape(term.issue_date, term.maturity_date, term.frequency, dc,
+                           first_coupon_date=term.first_coupon_date, stub=term.stub, eom=term.eom)
     # current period: start <= settle < end  (settling on a coupon date -> next period, zero accrued)
-    c = next(i for i, p in enumerate(periods) if p.start <= settle < p.end)
-    cur = periods[c]
-    elapsed = units_between(cur.start, settle, cur, dc, term.frequency, use_eom, term.maturity_date)
+    c = shape.locate(settle)
+    cur = shape.period(c)
+    elapsed = units_between(cur.start, settle, cur, dc, term.frequency, shape.roll_eom, term.maturity_date)
     per_unit_coupon = Fraction(term.face) * Fraction(term.coupon_rate) / term.frequency
-
-    pay_dates, amounts, times = [], [], []
-    t = cur.units - elapsed
-    for j in range(c, len(periods)):
-        p = periods[j]
-        if j > c:
-            t += p.units
-        amt = per_unit_coupon * p.units
-        if j == len(periods) - 1:
-            amt += Fraction(term.face)
-        pay_dates.append(p.pay_date)
-        amounts.append(amt)
-        times.append(t)
     return CompiledBond(
         bond_id=term.bond_id, settle=settle, frequency=term.frequency, face=term.face,
-        pay_dates=tuple(pay_dates), amounts=tuple(amounts), times=tuple(times),
-        accrued_amount=per_unit_coupon * elapsed,
-        accrual_fraction=elapsed / cur.units,
-        current_coupon=per_unit_coupon * cur.units,
+        n_flows=shape.n_periods - c, t0=cur.units - elapsed,
+        first_coupon=per_unit_coupon * cur.units, regular_coupon=per_unit_coupon,
+        accrued_amount=per_unit_coupon * elapsed, accrual_fraction=elapsed / cur.units,
+        current_index=c, shape=shape,
     )
 
 
@@ -149,11 +165,11 @@ def compile_bond(term: TermSheet, settle: date) -> CompiledBond:
 def pack(bonds: Sequence[CompiledBond]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Pad bonds into (N, M) cash-flow and time matrices (+ frequency vector)."""
     n = len(bonds)
-    m = max((len(b.amounts) for b in bonds), default=1)
+    m = max((b.n_flows for b in bonds), default=1)
     cf = np.zeros((n, m), dtype=np.float64)
     tt = np.zeros((n, m), dtype=np.float64)
     for i, b in enumerate(bonds):
-        k = len(b.amounts)
+        k = b.n_flows
         cf[i, :k] = b.cf_per100()
         tt[i, :k] = b.times_array()
     freq = np.array([b.frequency for b in bonds], dtype=np.float64)
@@ -235,13 +251,18 @@ def solve_yield_matrix(cf, tt, freq, target, tol: float = YTM_TOL, max_iter: int
         hi = np.where(active & (r < 0), y, hi)
         with np.errstate(all="ignore"):
             y_newton = y - r / dp
-        ok = np.isfinite(y_newton) & (y_newton > lo) & (y_newton < hi)
+        newton_step = np.abs(y_newton - y)
+        # A Newton step below tolerance is accepted even if it lands on the bracket edge:
+        # once the step underflows, y_newton == y == lo (or hi) and a strict bracket test
+        # would wrongly fall back to bisection (see AI_LOG #4).
+        tiny = np.isfinite(y_newton) & (newton_step <= tol)
+        ok = tiny | (np.isfinite(y_newton) & (y_newton > lo) & (y_newton < hi))
         y_new = np.where(ok, y_newton, 0.5 * (lo + hi))
         y_new = np.where(exact, y, y_new)
         step = np.abs(y_new - y)
         iters = iters + active
         y = np.where(active, y_new, y)
-        done = active & ((step <= tol) | exact | (hi - lo <= tol))
+        done = active & (tiny | exact | (step <= tol) | (hi - lo <= tol))
         converged |= done
         active &= ~done
     y = np.where(feasible & converged, y, np.nan)

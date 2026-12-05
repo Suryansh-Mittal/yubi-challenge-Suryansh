@@ -100,3 +100,30 @@ def test_schedule_properties(issue, years, extra_days, freq, dc, stub, eom):
     assert all(x.units == 1 for x in p if not x.is_stub)
     assert all(x.units > 0 for x in p)
     assert sum(1 for x in p if x.is_stub) <= 1 and (not p[0].is_stub or True)
+
+
+# ---------------------------------------------------------------- O(1) shape vs naive oracle
+from bond_engine.schedule import schedule_shape  # noqa: E402
+from reference_schedule import reference_periods  # noqa: E402
+
+
+@settings(max_examples=300, deadline=None)
+@given(
+    issue=st.dates(min_value=D(2000, 1, 1), max_value=D(2040, 12, 31)),
+    months=st.integers(1, 12 * 60), extra_days=st.integers(-40, 40),
+    freq=st.sampled_from([1, 2, 4, 12]),
+    dc=st.sampled_from(["30/360", "30/360 US", "30E/360", "ACT/360", "ACT/365F", "ACT/ACT ISDA", "ACT/ACT ICMA"]),
+    stub=st.sampled_from(["short", "long"]), eom=st.booleans(), data=st.data(),
+)
+def test_shape_matches_naive_reference(issue, months, extra_days, freq, dc, stub, eom, data):
+    from datetime import timedelta
+    mat = add_months(issue, months) + timedelta(days=extra_days)
+    assume(mat > issue)
+    fast = [(p.start, p.end, p.units, p.is_stub)
+            for p in generate_schedule(issue, mat, freq, dc, stub=stub, eom=eom)]
+    assert fast == reference_periods(issue, mat, freq, dc, stub=stub, eom=eom)
+    shape = schedule_shape(issue, mat, freq, dc, stub=stub, eom=eom)
+    # locate() agrees with a linear scan for a random date in the bond's life
+    d = data.draw(st.dates(min_value=issue, max_value=mat - timedelta(days=1)))
+    i = shape.locate(d)
+    assert fast[i][0] <= d < fast[i][1]

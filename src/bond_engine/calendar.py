@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable, Dict, FrozenSet, Iterable, Tuple
@@ -59,7 +60,7 @@ class BusinessCalendar:
     def is_holiday(self, d: date) -> bool:
         if d in self.holidays:
             return True
-        return any(d in set(rule(d.year)) for rule in self.rules)
+        return any(d in _rule_dates(rule, d.year) for rule in self.rules)
 
     def is_business_day(self, d: date) -> bool:
         return d.weekday() not in self.weekend and not self.is_holiday(d)
@@ -85,6 +86,11 @@ class BusinessCalendar:
 
     def with_holidays(self, extra: Iterable[date], name: str | None = None) -> "BusinessCalendar":
         return BusinessCalendar(name or self.name, self.weekend, self.holidays | frozenset(extra), self.rules)
+
+
+@lru_cache(maxsize=4096)
+def _rule_dates(rule: HolidayRule, year: int) -> FrozenSet[date]:
+    return frozenset(rule(year))
 
 
 def adjust(d: date, convention: str, cal: BusinessCalendar) -> date:

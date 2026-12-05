@@ -20,7 +20,7 @@ bonds); payment dates are adjusted with the business-day convention.
 from __future__ import annotations
 
 import calendar as _stdcal
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from fractions import Fraction
 from typing import List, Optional
@@ -28,7 +28,8 @@ from typing import List, Optional
 from .calendar import BusinessCalendar, adjust
 from .daycount import DayCount, get_day_count
 
-__all__ = ["Period", "add_months", "is_end_of_month", "generate_schedule", "units_between"]
+__all__ = ["Period", "ScheduleShape", "schedule_shape", "add_months", "is_end_of_month",
+           "generate_schedule", "units_between"]
 
 VALID_FREQUENCIES = (1, 2, 4, 12)
 
@@ -121,6 +122,119 @@ def _period_units(start: date, end: date, is_stub: bool, day_count: DayCount,
     return frequency * day_count.fraction(start, end)
 
 
+@dataclass(frozen=True)
+class ScheduleShape:
+    """O(1) description of a whole schedule.
+
+    Grid dates are ``g(k) = maturity - k * tenor`` (k = 0 is maturity).  There are
+    ``m + 1`` periods: period 0 is ``[issue, g(m)]`` (a stub unless ``on_grid``) and
+    period ``i >= 1`` is ``[g(m-i+1), g(m-i)]``, always regular.  Nothing is
+    materialised, so locating the current period of a 100-year monthly bond costs
+    the same as for a 1-year bond.
+    """
+
+    issue: date
+    maturity: date
+    frequency: int
+    tenor: int
+    roll_eom: bool
+    m: int
+    on_grid: bool
+    first_units: Fraction
+    day_count: DayCount
+
+    @property
+    def n_periods(self) -> int:
+        return self.m + 1
+
+    def grid(self, k: int) -> date:
+        return add_months(self.maturity, -k * self.tenor, self.roll_eom)
+
+    def period(self, i: int) -> Period:
+        """Period ``i`` (0-based) with unadjusted pay date."""
+        if i == 0:
+            e = self.grid(self.m)
+            return Period(self.issue, e, e, self.first_units, not self.on_grid)
+        if not 0 < i <= self.m:
+            raise IndexError(i)
+        k = self.m - i
+        e = self.grid(k)
+        return Period(self.grid(k + 1), e, e, Fraction(1), False)
+
+    def locate(self, d: date) -> int:
+        """Index of the period with ``start <= d < end`` (issue <= d < maturity)."""
+        if not self.issue <= d < self.maturity:
+            raise ValueError(f"date {d} outside {self.issue}..{self.maturity}")
+        if d < self.grid(self.m):
+            return 0
+        # find k with g(k+1) <= d < g(k); estimate from the month count, then correct
+        k = max(0, min(self.m - 1, _months_between(d, self.maturity) // self.tenor))
+        while k > 0 and self.grid(k) <= d:
+            k -= 1
+        while self.grid(k + 1) > d:
+            k += 1
+        return self.m - k
+
+
+def schedule_shape(
+    issue_date: date,
+    maturity_date: date,
+    frequency: int,
+    day_count: str | DayCount = "30/360",
+    first_coupon_date: Optional[date] = None,
+    stub: str = "short",
+    eom: bool = True,
+) -> ScheduleShape:
+    if frequency not in VALID_FREQUENCIES:
+        raise ValueError(f"frequency must be one of {VALID_FREQUENCIES}, got {frequency}")
+    if maturity_date <= issue_date:
+        raise ValueError("maturity_date must be after issue_date")
+    if stub not in ("short", "long"):
+        raise ValueError("stub must be 'short' or 'long'")
+    dc = get_day_count(day_count) if isinstance(day_count, str) else day_count
+    tenor = 12 // frequency
+    roll_eom = eom and is_end_of_month(maturity_date)
+
+    def g(k: int) -> date:
+        return add_months(maturity_date, -k * tenor, roll_eom)
+
+    if first_coupon_date is not None:
+        if not (issue_date < first_coupon_date <= maturity_date):
+            raise ValueError("first_coupon_date must be after issue_date and on/before maturity")
+        inside = lambda d: d >= first_coupon_date  # noqa: E731
+    else:
+        inside = lambda d: d > issue_date  # noqa: E731
+
+    # m = largest k whose grid date is still inside (g(0) = maturity always is)
+    m = max(0, _months_between(first_coupon_date or issue_date, maturity_date) // tenor)
+    while m > 0 and not inside(g(m)):
+        m -= 1
+    while inside(g(m + 1)):
+        m += 1
+
+    on_grid = g(m + 1) == issue_date
+    if first_coupon_date is not None:
+        if g(m) != first_coupon_date:
+            raise ValueError(
+                f"first_coupon_date {first_coupon_date} is not on the regular grid rolled back "
+                f"from maturity (nearest grid date {g(m)})"
+            )
+    elif not on_grid and stub == "long" and m > 0:
+        m -= 1                                  # merge the short stub into the next period
+
+    first_units = _period_units(issue_date, g(m), not on_grid, dc, frequency, roll_eom, maturity_date)
+    if first_units == 0 and not on_grid and m > 0:
+        # A stub that is non-empty in calendar days but zero under the day count
+        # (e.g. 30-Jan -> 31-Jan under 30/360) would pay nothing and have zero length:
+        # fold it into the next period as a long stub.
+        m -= 1
+        first_units = _period_units(issue_date, g(m), True, dc, frequency, roll_eom, maturity_date)
+    if first_units <= 0:
+        raise ValueError(f"degenerate first period {issue_date}..{g(m)} under {dc.name}")
+    return ScheduleShape(issue_date, maturity_date, frequency, tenor, roll_eom, m, on_grid,
+                         first_units, dc)
+
+
 def generate_schedule(
     issue_date: date,
     maturity_date: date,
@@ -132,64 +246,12 @@ def generate_schedule(
     calendar: Optional[BusinessCalendar] = None,
     business_day_convention: str = "UNADJUSTED",
 ) -> List[Period]:
-    if frequency not in VALID_FREQUENCIES:
-        raise ValueError(f"frequency must be one of {VALID_FREQUENCIES}, got {frequency}")
-    if maturity_date <= issue_date:
-        raise ValueError("maturity_date must be after issue_date")
-    if stub not in ("short", "long"):
-        raise ValueError("stub must be 'short' or 'long'")
-    dc = get_day_count(day_count) if isinstance(day_count, str) else day_count
-    tenor = 12 // frequency
-    use_eom = eom and is_end_of_month(maturity_date)
-
-    if first_coupon_date is not None:
-        if not (issue_date < first_coupon_date <= maturity_date):
-            raise ValueError("first_coupon_date must be after issue_date and on/before maturity")
-        boundary = first_coupon_date
-    else:
-        boundary = issue_date
-
-    # Regular grid, generated backward from maturity.
-    grid = [maturity_date]
-    k = 1
-    while True:
-        d = add_months(maturity_date, -k * tenor, use_eom)
-        if d < boundary or (d == boundary and first_coupon_date is None):
-            break
-        grid.append(d)
-        k += 1
-    grid.reverse()  # ascending, all > issue (or >= first coupon)
-
-    if first_coupon_date is not None:
-        if grid[0] != first_coupon_date:
-            raise ValueError(
-                f"first_coupon_date {first_coupon_date} is not on the regular grid rolled back "
-                f"from maturity (nearest grid date {grid[0]})"
-            )
-        stub_start, stub_end = issue_date, first_coupon_date
-        on_grid = add_months(first_coupon_date, -tenor, use_eom) == issue_date
-    else:
-        stub_start, stub_end = issue_date, grid[0]
-        on_grid = add_months(grid[0], -tenor, use_eom) == issue_date
-        if not on_grid and stub == "long" and len(grid) > 1:
-            grid = grid[1:]
-            stub_end = grid[0]
-
-    dates = [stub_start] + grid
-    if not on_grid and len(dates) > 2 and \
-            _period_units(dates[0], dates[1], True, dc, frequency, use_eom, maturity_date) == 0:
-        # A stub that is non-empty in calendar days but zero under the day count
-        # (e.g. 30-Jan -> 31-Jan under 30/360) would pay nothing and have zero length:
-        # fold it into the next period as a long stub.
-        dates = [dates[0]] + dates[2:]
-
-    periods: List[Period] = []
-    for i in range(len(dates) - 1):
-        s, e = dates[i], dates[i + 1]
-        is_stub = (i == 0) and not on_grid
-        units = _period_units(s, e, is_stub, dc, frequency, use_eom, maturity_date)
-        if units <= 0:
-            raise ValueError(f"degenerate period {s}..{e} under {dc.name}")
-        pay = adjust(e, business_day_convention, calendar) if calendar is not None else e
-        periods.append(Period(s, e, pay, units, is_stub))
+    """Materialise every period (with business-day-adjusted pay dates)."""
+    shape = schedule_shape(issue_date, maturity_date, frequency, day_count, first_coupon_date, stub, eom)
+    periods = []
+    for i in range(shape.n_periods):
+        p = shape.period(i)
+        if calendar is not None:
+            p = replace(p, pay_date=adjust(p.end, business_day_convention, calendar))
+        periods.append(p)
     return periods

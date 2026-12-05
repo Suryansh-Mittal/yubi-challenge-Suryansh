@@ -1,0 +1,185 @@
+"""Batch pricing: vectorised NumPy kernel + optional multiprocessing.
+
+Pipeline per batch:
+
+1. *compile*  - per bond (pure Python, exact): settlement date, schedule, future
+   cash flows, period-unit times, exact accrued interest.  Invalid bonds become
+   error rows; they never abort the batch.
+2. *bucket*   - bonds are ordered by cash-flow count and packed into blocks of
+   ``block_size`` rows so padding stays small (a single 100y monthly bond does
+   not inflate everyone's matrix to 1200 columns).
+3. *kernel*   - one vectorised call per block: Newton/bisection yield solve for
+   price quotes, pricing for yield quotes, analytic + effective risk.
+4. *assemble* - results are scattered back to input order.
+
+Every per-bond number is a function of that bond's row only (column-sequential
+accumulation, exact-zero padding, per-row solver state), so results are identical
+for any input order, block size or worker count.  ``tests/test_batch.py`` checks it.
+"""
+
+from __future__ import annotations
+
+import multiprocessing as mp
+import os
+import sys
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+from typing import List, Optional, Sequence
+
+import numpy as np
+
+from .models import MarketQuote, TermSheet
+from .pricing import (PRICE_QUANTUM, CompiledBond, compile_bond, float_to_decimal,
+                      pack, settlement_date, solve_yield_matrix)
+from .risk import risk_matrix
+
+__all__ = ["BatchResult", "price_batch", "compile_all", "RISK_FIELDS"]
+
+RISK_FIELDS = ("macaulay", "modified", "convexity", "dv01", "effective_duration", "effective_convexity")
+DEFAULT_BLOCK = 8192
+
+
+@dataclass
+class BatchResult:
+    bond_id: List[str]
+    settle: List[Optional[date]]
+    quote_type: List[str]
+    ytm: np.ndarray
+    clean: List[Optional[Decimal]]
+    accrued: List[Optional[Decimal]]
+    dirty: List[Optional[Decimal]]
+    accrued_amount: List[Optional[Decimal]]
+    risk: dict
+    iterations: np.ndarray
+    status: List[str]
+    error: List[str]
+
+    def __len__(self) -> int:
+        return len(self.bond_id)
+
+    @staticmethod
+    def empty(n: int) -> "BatchResult":
+        return BatchResult(
+            bond_id=[""] * n, settle=[None] * n, quote_type=[""] * n,
+            ytm=np.full(n, np.nan), clean=[None] * n, accrued=[None] * n, dirty=[None] * n,
+            accrued_amount=[None] * n, risk={k: np.full(n, np.nan) for k in RISK_FIELDS},
+            iterations=np.zeros(n, dtype=np.int64), status=["ERROR"] * n, error=[""] * n,
+        )
+
+    @staticmethod
+    def concat(parts: Sequence["BatchResult"]) -> "BatchResult":
+        if not parts:
+            return BatchResult.empty(0)
+        cat = lambda name: [x for p in parts for x in getattr(p, name)]  # noqa: E731
+        return BatchResult(
+            bond_id=cat("bond_id"), settle=cat("settle"), quote_type=cat("quote_type"),
+            ytm=np.concatenate([p.ytm for p in parts]), clean=cat("clean"), accrued=cat("accrued"),
+            dirty=cat("dirty"), accrued_amount=cat("accrued_amount"),
+            risk={k: np.concatenate([p.risk[k] for p in parts]) for k in RISK_FIELDS},
+            iterations=np.concatenate([p.iterations for p in parts]),
+            status=cat("status"), error=cat("error"),
+        )
+
+
+def compile_all(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote]):
+    """Compile every (term, quote) pair; returns (compiled-or-None list, error list)."""
+    compiled: List[Optional[CompiledBond]] = []
+    errors: List[str] = []
+    for t, q in zip(terms, quotes):
+        try:
+            if t.bond_id != q.bond_id:
+                raise ValueError(f"quote for {q.bond_id!r} paired with term sheet {t.bond_id!r}")
+            settle = q.settle_date or settlement_date(t, q.trade_date)
+            compiled.append(compile_bond(t, settle))
+            errors.append("")
+        except (ValueError, ArithmeticError) as exc:
+            compiled.append(None)
+            errors.append(str(exc))
+    return compiled, errors
+
+
+def _price_serial(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote],
+                  block_size: int = DEFAULT_BLOCK) -> BatchResult:
+    n = len(terms)
+    if len(quotes) != n:
+        raise ValueError("terms and quotes must have the same length")
+    out = BatchResult.empty(n)
+    compiled, errors = compile_all(terms, quotes)
+    for i in range(n):
+        out.bond_id[i] = terms[i].bond_id
+        out.quote_type[i] = "price" if quotes[i].clean_price is not None else "yield"
+        out.error[i] = errors[i]
+        if compiled[i] is not None:
+            out.settle[i] = compiled[i].settle
+
+    ok_idx = [i for i in range(n) if compiled[i] is not None]
+    # stable sort by cash-flow count -> blocks with little padding
+    ok_idx.sort(key=lambda i: compiled[i].n_flows)
+    for s in range(0, len(ok_idx), block_size):
+        idx = ok_idx[s:s + block_size]
+        bonds = [compiled[i] for i in idx]
+        cf, tt, freq = pack(bonds)
+        accrued = [b.accrued_per100 for b in bonds]
+        is_px = np.array([quotes[i].clean_price is not None for i in idx])
+        clean_in = [quotes[i].clean_price.quantize(PRICE_QUANTUM) if is_px[k] else None
+                    for k, i in enumerate(idx)]
+        target = np.array([float(clean_in[k] + accrued[k]) if is_px[k] else np.nan
+                           for k in range(len(idx))])
+        y = np.array([float(quotes[i].ytm) if not is_px[k] else np.nan for k, i in enumerate(idx)])
+        its = np.zeros(len(idx), dtype=np.int64)
+        if is_px.any():
+            # solve only the rows that need it (row-independent, so sub-selecting is safe)
+            ys, it, conv = solve_yield_matrix(cf[is_px], tt[is_px], freq[is_px], target[is_px])
+            y[is_px] = ys
+            its[is_px] = it
+            bad = np.flatnonzero(is_px)[~conv]
+            for k in bad:
+                out.error[idx[k]] = "no yield in [-50%, 500%] reproduces the quoted price"
+        good = np.isfinite(y)
+        r = risk_matrix(cf, tt, freq, np.where(good, y, 0.0))
+        for k, i in enumerate(idx):
+            if not good[k]:
+                continue
+            if is_px[k]:
+                clean = clean_in[k]
+                dirty = clean + accrued[k]
+            else:
+                dirty = float_to_decimal(float(r["dirty"][k]))
+                clean = dirty - accrued[k]
+            out.ytm[i] = y[k]
+            out.clean[i], out.accrued[i], out.dirty[i] = clean, accrued[k], dirty
+            b = bonds[k]
+            out.accrued_amount[i] = (accrued[k] * b.face / 100).quantize(Decimal("0.000001"))
+            for f in RISK_FIELDS:
+                out.risk[f][i] = r[f][k]
+            out.iterations[i] = its[k]
+            out.status[i] = "OK"
+    return out
+
+
+def _worker(args):
+    terms, quotes, block_size = args
+    return _price_serial(terms, quotes, block_size)
+
+
+def price_batch(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote], workers: int = 1,
+                block_size: int = DEFAULT_BLOCK, chunk_size: Optional[int] = None) -> BatchResult:
+    """Price ``terms`` against ``quotes``.  ``workers > 1`` uses a process pool.
+
+    Output is always in input order and independent of ``workers``/``block_size``.
+    """
+    terms, quotes = list(terms), list(quotes)
+    if len(terms) != len(quotes):
+        raise ValueError("terms and quotes must have the same length")
+    if workers <= 0:
+        workers = os.cpu_count() or 1
+    n = len(terms)
+    if workers == 1 or n < 2 * block_size:
+        return _price_serial(terms, quotes, block_size)
+    chunk = chunk_size or max(block_size, -(-n // (workers * 4)))
+    jobs = [(terms[s:s + chunk], quotes[s:s + chunk], block_size) for s in range(0, n, chunk)]
+    ctx = mp.get_context("fork" if sys.platform.startswith("linux") else "spawn")
+    with ctx.Pool(workers) as pool:
+        parts = pool.map(_worker, jobs, chunksize=1)  # map preserves job order
+    return BatchResult.concat(parts)
