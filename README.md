@@ -1,1 +1,144 @@
-# placeholder
+# High-Precision Bond Pricing Engine
+
+Yubi Engineering Campus Challenge, **Problem 1**. A deterministic, high-throughput pricer for
+fixed-rate bullet bonds: term-sheet conventions, day counts, business-day calendars, coupon schedules
+with stubs, accrued interest, clean/dirty price, price-to-yield and yield-to-price, and price
+sensitivity to yield (Macaulay/modified duration, convexity, DV01, effective duration/convexity).
+
+## Run it
+
+```bash
+make run          # generate seeded sample data, price it, write out/ (about 10 s)
+make test         # 114 unit, edge-case and Hypothesis property tests
+make bench        # throughput / latency benchmarks -> bench/results.json (several minutes for 1M)
+
+# or fully containerised
+docker build -t bond-engine . && docker run --rm bond-engine
+make docker-run   # same, with results written to ./out on the host
+make docker-test  # test suite inside the container
+```
+
+`make` uses [uv](https://docs.astral.sh/uv/) with the frozen `uv.lock` when it is installed;
+otherwise it builds `.venv` with Python 3.11 from the hash-pinned `requirements.lock`. Every
+dependency is pinned with `==`. No network access is needed at runtime.
+
+Other commands:
+
+```bash
+# price your own files (CSV columns = TermSheet / MarketQuote field names)
+uv run bond-engine price --terms terms.csv --quotes quotes.csv --out results.csv
+# one bond, JSON out
+uv run bond-engine quote --preset IN_GSEC --coupon 0.0718 --issue 2023-07-24 \
+    --maturity 2033-07-24 --settle 2026-12-07 --price 101.25
+# just the sample data
+uv run bond-engine gen --universe stress --n 1000 --out data/
+```
+
+`make run` writes `out/data/*_{terms,quotes}.csv`, `out/results_<universe>.csv` and
+`out/summary.json` (counts, YTM iterations, risk ranges and a SHA-256 for each results file). It
+ends with a determinism self-check: it re-prices the in-sample file in shuffled order on one process
+and compares the result with the parallel run.
+
+## Architecture and execution flow
+
+```
+term sheets + quotes (CSV / objects)
+        |
+        v
+ models.py        frozen, strictly validated TermSheet / MarketQuote (Decimal money, ISO dates)
+        |
+        v
+ compile (per bond, exact)                                   pricing.compile_bond
+   settlement   = trade date + lag business days            calendar.py
+   schedule     = O(1) ScheduleShape rolled back from maturity  schedule.py
+   locate       current period; elapsed period-units        daycount.py
+   cash flows   Fraction amounts, times t0, t0+1, ...
+   accrued      exact Fraction -> Decimal (1e-10 per 100)
+        |
+        v
+ bucket + pack   sort by #cash flows, cache-sized (rows x cols) blocks,   batch.py
+                 zero-padded float64 matrices CF[N,M], T[N,M]
+        |
+        v
+ vectorised kernel (NumPy, all bonds of a block at once)    pricing.py / risk.py
+   price quotes  -> safeguarded Newton YTM solve (bracket [-50%, 500%], tol 1e-12, <= 100 iter)
+   yield quotes  -> dirty price
+   both          -> Macaulay, modified, convexity, DV01, effective duration/convexity
+        |
+        v
+ assemble        Decimal clean/dirty/accrued, scatter back to input order       batch.py
+        |
+        v
+ io.py           fixed-format CSV + JSON summary                                cli.py
+```
+
+`batch.price_batch(..., workers=W)` splits the input into contiguous chunks, runs the same
+pipeline in a process pool, and concatenates the results in order.
+
+| Module | Responsibility |
+|---|---|
+| `models.py` | `TermSheet`, `MarketQuote`, presets `IN_GSEC`, `IN_CORP`, `US_TSY`, `EUR_CORP` |
+| `daycount.py` | 30/360 Bond Basis, 30/360 US (SIA Feb-EOM rules), 30E/360, ACT/360, ACT/365F, ACT/ACT ISDA, ACT/ACT ICMA. Registry: `@register("NAME")` adds a convention |
+| `calendar.py` | Weekends, holiday sets (CSV loader) and rule-based fixed-date holidays; Following, Modified Following, Preceding, Modified Preceding; business-day settlement lag |
+| `schedule.py` | Backward generation from maturity, short or long first stub, explicit first-coupon date, end-of-month rule, ICMA notional periods. `ScheduleShape` locates the current period without materialising the schedule |
+| `pricing.py` | Accrued interest, clean/dirty price, vectorised price and YTM solver, scalar API |
+| `risk.py` | Analytic and bump-and-reprice sensitivities |
+| `batch.py` | Bucketing, blocking, multiprocessing, error rows |
+| `datagen.py` | Seeded `in_sample` / `out_of_sample` / `stress` universes |
+| `io.py`, `cli.py` | CSV/JSON in and out, entry points |
+
+## Conventions and maths
+
+* **Time axis.** Cash flow *k* is at `t_k` coupon periods from settlement:
+  `t_1 = units(current period) - elapsed`, then `+1` per period. A regular period is exactly
+  1 unit. A stub is measured with ICMA notional periods (ACT/ACT ICMA) or as
+  `f * DCF(start, end)` for other conventions.
+* **Coupons.** `face * rate / f * units`, so a regular coupon is always exactly `face*rate/f`.
+* **Accrued interest.** `face * rate / f * elapsed`, where `elapsed` is the bond's day-count share
+  of the current period (days/days for ICMA). It is computed as an exact `Fraction` and rounded once
+  (banker's rounding) to 1e-10 per 100 face. It is 0 on coupon dates and never more than one coupon.
+* **Price.** `dirty = sum CF_k (1 + y/f)^(-t_k)` (street convention, compounding at the coupon
+  frequency). `clean = dirty - accrued` is computed in `Decimal`, so `dirty == clean + accrued`
+  holds exactly.
+* **Accrual vs payment dates.** Accrual uses unadjusted dates and payment dates are business-day
+  adjusted, which is the standard for fixed-rate bonds.
+* **Price elasticity of demand** is read as price sensitivity to yield: duration, convexity and DV01.
+
+## Determinism
+
+The same input gives byte-identical output whatever the input order, block size or worker count:
+
+1. Each bond's numbers depend only on its own matrix row. Row sums use `np.cumsum(...)[:, -1]`,
+   which is strictly sequential. `ndarray.sum` is not, because its pairwise grouping changes with
+   the padded width. Padding cells are exact zeros.
+2. Solver state (bracket, iterate, stopping) is per row, and so is the starting point
+   (see `AI_LOG.md` #1).
+3. Money values go through `Fraction` to a single `Decimal` rounding. Floats are written with fixed
+   formats. The seeded data generator uses `PCG64`.
+
+`tests/test_batch.py` checks shuffled input, block sizes 1 to 100,000, and 1 versus 3 worker
+processes. `make run` re-checks this on every run. Local and Docker runs produce identical SHA-256
+hashes.
+
+## Tests (`tests/`)
+
+These are unit and reference tests: Excel `PRICE`/`YIELD` documentation examples, hand-computed day
+counts covering leap years, Feb-28/29 and the 31st, and hand-computed accrued interest. Hypothesis
+properties over random valid bonds (1-100y, every day count and frequency, stubs, EOM, negative
+yields) check:
+
+price -> yield -> price round trip < 1e-9 per 100 · dirty = clean + accrued exactly · price strictly
+decreasing in yield · convexity > 0 · accrued = 0 on coupon dates and <= one coupon · par on a coupon
+date at y = coupon · zero-coupon closed form · undiscounted flows = face + sum of coupons · analytic vs
+bump duration and convexity · Macaulay <= maturity · O(1) schedule equals a naive reference schedule ·
+determinism under shuffling, blocking and multiprocessing · invalid input rejected with a clear error.
+
+Run `HYPOTHESIS_PROFILE=ci make test` for 4x more examples per property.
+
+## Limits and assumptions
+
+These cover fixed-rate, option-free bullet bonds only: no floaters, amortisers, calls/puts or
+inflation linkers. Final-period money-market (simple) yield is not applied, and yields always
+compound at the coupon frequency. Lunar-calendar holidays must be loaded from the official list
+with `load_holidays_csv`. Only fixed-date Indian holidays are built in, because the engine
+hardcodes no lookup tables.
