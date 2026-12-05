@@ -10,7 +10,7 @@ sensitivity to yield (Macaulay/modified duration, convexity, DV01, effective dur
 ```bash
 make run          # generate seeded sample data, price it, write out/ (about 10 s)
 make test         # unit, edge-case, adversarial-input and Hypothesis property tests
-make bench        # throughput / latency benchmarks -> bench/results.json (about 5 min incl. 1M bonds)
+make bench        # throughput / latency benchmarks -> out/bench_results.json (about 5 min incl. 1M bonds)
 
 # or fully containerised (plain Dockerfile, any Docker engine)
 docker build -t bond-engine . && docker run --rm bond-engine
@@ -18,9 +18,9 @@ make docker-run   # same, with results written to ./out on the host
 make docker-test  # test suite inside the container
 ```
 
-`make` picks the first available toolchain: **uv** (frozen `uv.lock`; uv fetches Python 3.11 if
-needed), else **python3.11** (`.venv` from the hash-pinned `requirements.lock`), else **docker**.
-Every dependency is pinned with `==`. No network access is needed at runtime.
+`make` picks the first available toolchain: **uv** (fetches Python 3.11 itself if needed), else
+**python3.11**, else **docker**. The first two build `.venv` from the single hash-pinned lockfile
+`requirements.lock`; every dependency is pinned with `==`. No network access is needed at runtime.
 
 `make run` writes `out/data/*_{terms,quotes}.csv`, `out/results_<universe>.csv` and
 `out/summary.json` (counts, YTM iterations, risk ranges, top error reasons and a SHA-256 for each
@@ -30,8 +30,8 @@ order on one process and compares the result with the parallel run.
 ## For evaluators: pricing your own data
 
 ```bash
-# local
-uv run bond-engine price --terms terms.csv --quotes quotes.csv --out results.csv [--format jsonl] \
+# local (any make target creates .venv first)
+.venv/bin/python -m bond_engine.cli price --terms terms.csv --quotes quotes.csv --out results.csv [--format jsonl] \
     [--workers N] [--chunk ROWS] [--summary summary.json]
 # docker
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" bond-engine price \
@@ -43,7 +43,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" bond-engine pric
   optional columns are `day_count, first_coupon_date, business_day_convention, calendar,
   settlement_lag, currency, eom, stub`. `quotes.csv` needs `bond_id`, one of `trade_date` /
   `settle_date`, and exactly one of `clean_price` (per 100 face) / `ytm` (a fraction: 0.0725 = 7.25%).
-  `coupon_rate` is a fraction too. `uv run bond-engine gen --universe out_of_sample --n 100` writes
+  `coupon_rate` is a fraction too. `.venv/bin/python -m bond_engine.cli gen --universe out_of_sample --n 100` writes
   example files.
 * **Output.** One row per quote, in quote order. `status` is `OK` or `ERROR`, and `error` gives the
   file, line and reason. Prices and accrued interest are exact decimals per 100 face; `ytm` and the
@@ -62,10 +62,10 @@ Other commands:
 
 ```bash
 # one bond, JSON out
-uv run bond-engine quote --preset IN_GSEC --coupon 0.0718 --issue 2023-07-24 \
+.venv/bin/python -m bond_engine.cli quote --preset IN_GSEC --coupon 0.0718 --issue 2023-07-24 \
     --maturity 2033-07-24 --settle 2026-12-07 --price 101.25
 # just the sample data
-uv run bond-engine gen --universe stress --n 1000 --out data/
+.venv/bin/python -m bond_engine.cli gen --universe stress --n 1000 --out data/
 ```
 
 ## Architecture and execution flow

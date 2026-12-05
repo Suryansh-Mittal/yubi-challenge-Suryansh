@@ -1,9 +1,10 @@
 # One-command entry points.
 #   make run / test / bench
 # Toolchain resolution (first match wins):
-#   1. uv            -> exact versions from uv.lock (uv fetches Python 3.11 itself if needed)
-#   2. python3.11    -> local .venv from the hash-pinned requirements.lock
+#   1. uv            -> .venv (uv fetches Python 3.11 itself if needed)
+#   2. python3.11    -> .venv via the standard venv module
 #   3. docker        -> everything inside the pinned container
+# Either way the only lockfile is the hash-pinned requirements.lock.
 SHELL := /bin/bash
 PYTHON ?= python3.11
 OUT ?= out
@@ -14,14 +15,12 @@ HAVE_UV := $(shell command -v uv 2>/dev/null)
 HAVE_PY := $(shell command -v $(PYTHON) 2>/dev/null)
 HAVE_DOCKER := $(shell command -v docker 2>/dev/null)
 
+PY := .venv/bin/python
+SETUP := .venv/.installed
 ifneq ($(HAVE_UV),)
   MODE := uv
-  PY := uv run --frozen --python 3.11 python
-  SETUP :=
 else ifneq ($(HAVE_PY),)
   MODE := venv
-  PY := .venv/bin/python
-  SETUP := .venv/.installed
 else ifneq ($(HAVE_DOCKER),)
   MODE := docker
 else
@@ -39,7 +38,7 @@ ifeq ($(MODE),docker)
 run: docker-run
 test: docker-test
 bench: docker-build
-	docker run --rm --entrypoint python bond-engine:latest scripts/bench.py
+	docker run --rm --entrypoint python bond-engine:latest -m bond_engine.bench
 else
 run: check-toolchain $(SETUP)
 	$(PY) -m bond_engine.cli run --n $(N) --out $(OUT) --workers $(WORKERS)
@@ -48,7 +47,7 @@ test: check-toolchain $(SETUP)
 	$(PY) -m pytest
 
 bench: check-toolchain $(SETUP)
-	$(PY) scripts/bench.py
+	$(PY) -m bond_engine.bench
 endif
 
 docker-build:
@@ -63,8 +62,13 @@ docker-test: docker-build
 	docker run --rm --entrypoint python bond-engine:latest -m pytest -p no:cacheprovider tests
 
 .venv/.installed: requirements.lock pyproject.toml
+ifeq ($(MODE),uv)
+	uv venv --quiet --python 3.11 .venv
+	uv pip install --quiet --python .venv/bin/python --require-hashes -r requirements.lock
+else
 	$(PYTHON) -m venv .venv
 	.venv/bin/pip install --require-hashes -r requirements.lock
+endif
 	echo "$(CURDIR)/src" > "$$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/bond_engine_src.pth"
 	touch $@
 

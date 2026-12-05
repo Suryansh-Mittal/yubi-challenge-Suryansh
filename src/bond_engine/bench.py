@@ -1,4 +1,4 @@
-"""Benchmarks for `make bench`.
+"""Benchmarks for `make bench` (``python -m bond_engine.bench``).
 
 Measures, for N in BENCH_SIZES (default 10k, 100k, 1M):
   * end-to-end batch throughput (compile + vectorised kernel + assembly), yield quotes and
@@ -6,7 +6,7 @@ Measures, for N in BENCH_SIZES (default 10k, 100k, 1M):
   * kernel-only throughput on pre-compiled matrices: vectorised vs a naive per-bond loop;
   * p50 / p99 single-bond latency through the scalar API;
   * YTM solver iteration counts.
-Writes bench/results.json and prints a markdown summary.
+Writes out/bench_results.json and prints a markdown summary.
 """
 
 from __future__ import annotations
@@ -20,11 +20,11 @@ from pathlib import Path
 
 import numpy as np
 
-from bond_engine.batch import blocks as make_blocks, compile_all, price_batch
-from bond_engine.datagen import DEFAULT_AS_OF, generate
-from bond_engine.models import MarketQuote
-from bond_engine.pricing import pack, price_from_yield_matrix, solve_yield_matrix
-from bond_engine.risk import risk_matrix
+from .batch import blocks as make_blocks, compile_all, price_batch
+from .datagen import DEFAULT_AS_OF, generate
+from .models import MarketQuote
+from .pricing import pack, price_from_yield_matrix, solve_yield_matrix
+from .risk import risk_matrix
 
 SIZES = [int(x) for x in os.environ.get("BENCH_SIZES", "10000,100000,1000000").split(",")]
 WORKERS = int(os.environ.get("BENCH_WORKERS", "0")) or (os.cpu_count() or 1)
@@ -122,8 +122,9 @@ def main() -> None:
         print(json.dumps(row))
         del terms, yq, pq, res, res_p, compiled, blocks, targets
 
-    Path("bench").mkdir(exist_ok=True)
-    Path("bench/results.json").write_text(json.dumps(out, indent=2) + "\n")
+    dest = Path(os.environ.get("BENCH_OUT", "out")) / "bench_results.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(out, indent=2) + "\n")
     print("\n| N | e2e yield-quotes 1 core | e2e yield-quotes all cores | e2e price-quotes (YTM solve) all cores "
           "| kernel vectorised | YTM iters mean/p99/max |")
     print("|---|---|---|---|---|---|")
@@ -139,7 +140,7 @@ def main() -> None:
               f"latency p50 {r0['kernel_latency_us']['p50']} us, p99 {r0['kernel_latency_us']['p99']} us")
         print(f"single bond end-to-end (compile + solve + risk + Decimal): p50 "
               f"{r0['e2e_single_bond_latency_us']['p50']} us, p99 {r0['e2e_single_bond_latency_us']['p99']} us")
-    print("results written to bench/results.json")
+    print(f"results written to {dest}")
 
 
 if __name__ == "__main__":
