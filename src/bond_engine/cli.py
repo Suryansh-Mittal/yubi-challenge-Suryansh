@@ -130,6 +130,8 @@ def cmd_quote(a) -> int:
         v = getattr(a, k)
         if v is not None:
             fields[k] = v
+    if not a.preset:
+        fields.setdefault("frequency", 2)
     term = from_preset(a.preset, **fields) if a.preset else TermSheet(**fields)
     q = MarketQuote(a.id, settle_date=a.settle, trade_date=a.trade,
                     clean_price=a.price, ytm=a.ytm)
@@ -182,7 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--coupon", required=True, help="annual rate as a fraction, e.g. 0.0725")
     q.add_argument("--issue", required=True)
     q.add_argument("--maturity", required=True)
-    q.add_argument("--frequency", type=int)
+    q.add_argument("--frequency", type=int, help="coupons per year (default 2 without a preset)")
     q.add_argument("--day-count", dest="day_count")
     q.add_argument("--calendar")
     q.add_argument("--bdc", dest="business_day_convention")
