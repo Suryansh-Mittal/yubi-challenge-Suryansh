@@ -29,7 +29,8 @@ docker-build:
 	docker build -t bond-engine:latest .
 
 docker-run: docker-build
-	docker run --rm -v "$(CURDIR)/$(OUT):/app/out" bond-engine:latest
+	mkdir -p $(OUT)
+	docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR)/$(OUT):/app/out" bond-engine:latest
 
 docker-test: docker-build
 	docker run --rm --entrypoint python bond-engine:latest -m pytest -p no:cacheprovider tests
