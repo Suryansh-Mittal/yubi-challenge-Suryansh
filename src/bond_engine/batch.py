@@ -30,13 +30,16 @@ from typing import List, Optional, Sequence
 import numpy as np
 
 from .models import MarketQuote, TermSheet
-from .pricing import (PRICE_QUANTUM, CompiledBond, compile_bond, float_to_decimal,
+from .pricing import (pay_dates_array, PRICE_QUANTUM, CompiledBond, compile_bond, float_to_decimal,
                       pack, settlement_date, solve_yield_matrix)
+from .curve import ZeroCurve, curve_pv_matrix, solve_spread_matrix
 from .risk import risk_matrix
 
-__all__ = ["BatchResult", "price_batch", "price_with_errors", "compile_all", "blocks", "RISK_FIELDS"]
+__all__ = ["CURVE_FIELDS", "FLOAT_FIELDS", "BatchResult", "price_batch", "price_with_errors", "compile_all", "blocks", "RISK_FIELDS"]
 
 RISK_FIELDS = ("macaulay", "modified", "convexity", "dv01", "effective_duration", "effective_convexity")
+CURVE_FIELDS = ("z_spread", "curve_dirty", "curve_dv01")   # filled only when a curve is supplied
+FLOAT_FIELDS = RISK_FIELDS + CURVE_FIELDS
 DEFAULT_BLOCK = 4096      # max rows per kernel call
 CELL_BUDGET = 1 << 16     # target rows x columns per block: keeps temporaries cache-resident
 
@@ -82,7 +85,7 @@ class BatchResult:
         return BatchResult(
             bond_id=[""] * n, settle=[None] * n, quote_type=[""] * n,
             ytm=np.full(n, np.nan), clean=[None] * n, accrued=[None] * n, dirty=[None] * n,
-            accrued_amount=[None] * n, risk={k: np.full(n, np.nan) for k in RISK_FIELDS},
+            accrued_amount=[None] * n, risk={k: np.full(n, np.nan) for k in FLOAT_FIELDS},
             iterations=np.zeros(n, dtype=np.int64), status=["ERROR"] * n, error=[""] * n,
         )
 
@@ -95,7 +98,7 @@ class BatchResult:
             bond_id=cat("bond_id"), settle=cat("settle"), quote_type=cat("quote_type"),
             ytm=np.concatenate([p.ytm for p in parts]), clean=cat("clean"), accrued=cat("accrued"),
             dirty=cat("dirty"), accrued_amount=cat("accrued_amount"),
-            risk={k: np.concatenate([p.risk[k] for p in parts]) for k in RISK_FIELDS},
+            risk={k: np.concatenate([p.risk[k] for p in parts]) for k in FLOAT_FIELDS},
             iterations=np.concatenate([p.iterations for p in parts]),
             status=cat("status"), error=cat("error"),
         )
@@ -122,7 +125,7 @@ def compile_all(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote]):
 
 
 def _price_serial(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote],
-                  block_size: int = DEFAULT_BLOCK) -> BatchResult:
+                  block_size: int = DEFAULT_BLOCK, curve: Optional[ZeroCurve] = None) -> BatchResult:
     n = len(terms)
     if len(quotes) != n:
         raise ValueError("terms and quotes must have the same length")
@@ -160,6 +163,8 @@ def _price_serial(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote],
                 out.error[idx[k]] = "no yield in [-50%, 500%] reproduces the quoted price"
         good = np.isfinite(y)
         r = risk_matrix(cf, tt, freq, np.where(good, y, 0.0))
+        if curve is not None:
+            _curve_block(curve, bonds, [terms[i] for i in idx], cf, good, is_px, target, r)
         for k, i in enumerate(idx):
             if not good[k]:
                 continue
@@ -175,27 +180,47 @@ def _price_serial(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote],
             out.accrued_amount[i] = (accrued[k] * b.face / 100).quantize(Decimal("0.000001"))
             for f in RISK_FIELDS:
                 out.risk[f][i] = r[f][k]
+            if curve is not None:
+                for f in CURVE_FIELDS:
+                    out.risk[f][i] = r[f][k]
             out.iterations[i] = its[k]
             out.status[i] = "OK"
     return out
+
+
+def _curve_block(curve, bonds, terms, cf, good, is_px, target, r) -> None:
+    """Curve price at zero spread, Z-spread to the market dirty price, curve DV01 (in place)."""
+    n, m = cf.shape
+    tau = np.zeros((n, m))
+    for k, (b, t) in enumerate(zip(bonds, terms)):
+        days = (pay_dates_array(b, t) - np.datetime64(b.settle, "D")).astype(np.int64)
+        tau[k, :len(days)] = np.maximum(days, 0) / 365.0
+    zero = curve.zero(tau)
+    p0, d1 = curve_pv_matrix(cf, tau, zero, np.zeros(n), 1)
+    market = np.where(is_px, target, r["dirty"])
+    z = np.full(n, np.nan)
+    if good.any():
+        z[good] = solve_spread_matrix(cf[good], tau[good], zero[good], market[good])
+    r["z_spread"], r["curve_dirty"], r["curve_dv01"] = z, p0, d1 * 1e-4
 
 
 _SHARED: tuple = ()  # (terms, quotes) inherited by forked workers: no input pickling
 
 
 def _worker(args):
-    terms, quotes, block_size = args
-    return _price_serial(terms, quotes, block_size)
+    terms, quotes, block_size, curve = args
+    return _price_serial(terms, quotes, block_size, curve)
 
 
 def _worker_shared(args):
     s, e, block_size = args
-    terms, quotes = _SHARED
-    return _price_serial(terms[s:e], quotes[s:e], block_size)
+    terms, quotes, curve = _SHARED
+    return _price_serial(terms[s:e], quotes[s:e], block_size, curve)
 
 
 def price_batch(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote], workers: int = 1,
-                block_size: int = DEFAULT_BLOCK, chunk_size: Optional[int] = None) -> BatchResult:
+                block_size: int = DEFAULT_BLOCK, chunk_size: Optional[int] = None,
+                curve: Optional[ZeroCurve] = None) -> BatchResult:
     """Price ``terms`` against ``quotes``.  ``workers > 1`` uses a process pool.
 
     Output is always in input order and independent of ``workers``/``block_size``.
@@ -208,11 +233,11 @@ def price_batch(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote], worke
         workers = os.cpu_count() or 1
     n = len(terms)
     if workers == 1 or n < 2 * min(block_size, 1024):
-        return _price_serial(terms, quotes, block_size)
+        return _price_serial(terms, quotes, block_size, curve)
     chunk = chunk_size or max(256, -(-n // (workers * 4)))
     ranges = [(s, min(n, s + chunk)) for s in range(0, n, chunk)]
     if "fork" in mp.get_all_start_methods() and sys.platform.startswith("linux"):
-        _SHARED = (terms, quotes)
+        _SHARED = (terms, quotes, curve)
         try:
             with mp.get_context("fork").Pool(workers) as pool:
                 parts = pool.map(_worker_shared, [(s, e, block_size) for s, e in ranges], chunksize=1)
@@ -220,13 +245,13 @@ def price_batch(terms: Sequence[TermSheet], quotes: Sequence[MarketQuote], worke
             _SHARED = ()
     else:  # spawn (macOS / Windows): ship the slices
         with mp.get_context("spawn").Pool(workers) as pool:
-            parts = pool.map(_worker, [(terms[s:e], quotes[s:e], block_size) for s, e in ranges],
+            parts = pool.map(_worker, [(terms[s:e], quotes[s:e], block_size, curve) for s, e in ranges],
                              chunksize=1)
     return BatchResult.concat(parts)
 
 
 def price_with_errors(items: Sequence[tuple], workers: int = 1,
-                      block_size: int = DEFAULT_BLOCK) -> BatchResult:
+                      block_size: int = DEFAULT_BLOCK, curve: Optional[ZeroCurve] = None) -> BatchResult:
     """Price a mixed list of ``(bond_id, term_or_None, quote_or_None, error)`` items.
 
     Items that already failed parsing/lookup become ERROR rows; the rest are priced.
@@ -235,7 +260,7 @@ def price_with_errors(items: Sequence[tuple], workers: int = 1,
     n = len(items)
     good = [i for i, it in enumerate(items) if it[1] is not None and it[2] is not None]
     priced = price_batch([items[i][1] for i in good], [items[i][2] for i in good],
-                         workers=workers, block_size=block_size)
+                         workers=workers, block_size=block_size, curve=curve)
     if len(good) == n:
         return priced
     out = BatchResult.empty(n)
@@ -251,7 +276,7 @@ def price_with_errors(items: Sequence[tuple], workers: int = 1,
         out.ytm[i] = priced.ytm[k]
         out.clean[i], out.accrued[i], out.dirty[i] = priced.clean[k], priced.accrued[k], priced.dirty[k]
         out.accrued_amount[i] = priced.accrued_amount[k]
-        for f in RISK_FIELDS:
+        for f in FLOAT_FIELDS:
             out.risk[f][i] = priced.risk[f][k]
         out.iterations[i] = priced.iterations[k]
         out.status[i] = priced.status[k]

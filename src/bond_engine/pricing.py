@@ -33,7 +33,7 @@ from typing import Sequence, Tuple
 
 import numpy as np
 
-from .calendar import adjust, get_calendar
+from .calendar import adjust, adjust_array, get_calendar
 from .daycount import get_day_count
 from .models import TermSheet
 from .schedule import ScheduleShape, schedule_shape, units_between
@@ -133,8 +133,29 @@ class CompiledBond:
     def pay_dates(self, term: TermSheet) -> Tuple[date, ...]:
         """Business-day-adjusted payment dates of the future flows (for cash-flow reports)."""
         cal = get_calendar(term.calendar)
-        return tuple(adjust(self.shape.period(i).end, term.business_day_convention, cal)
-                     for i in range(self.current_index, self.shape.n_periods))
+        bdc = term.business_day_convention          # already normalised by TermSheet
+        sh = self.shape
+        out = []
+        for i in range(self.current_index, sh.n_periods):
+            d = sh.grid(sh.m - i)                   # period i ends on grid date g(m - i)
+            out.append(d if cal.is_business_day(d) else adjust(d, bdc, cal))
+        return tuple(out)
+
+
+def pay_dates_array(b: "CompiledBond", term: TermSheet) -> np.ndarray:
+    """Adjusted payment dates of the future flows as ``datetime64[D]`` (vectorised)."""
+    sh = b.shape
+    mat = sh.maturity
+    k = np.arange(sh.m - b.current_index, -1, -1, dtype=np.int64)       # grid index per flow
+    idx = mat.year * 12 + (mat.month - 1) - k * sh.tenor
+    first = (idx - 1970 * 12).astype("datetime64[M]").astype("datetime64[D]")
+    dim = ((idx + 1 - 1970 * 12).astype("datetime64[M]").astype("datetime64[D]") - first).astype(np.int64)
+    if sh.roll_eom:
+        day = dim
+    else:
+        day = np.minimum(mat.day, dim)
+    d = first + (day - 1).astype("timedelta64[D]")
+    return adjust_array(d, term.business_day_convention, term.calendar)
 
 
 def compile_bond(term: TermSheet, settle: date) -> CompiledBond:

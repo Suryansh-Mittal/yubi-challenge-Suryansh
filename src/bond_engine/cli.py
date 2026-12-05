@@ -20,7 +20,8 @@ from pathlib import Path
 
 from . import __version__
 from .batch import RISK_FIELDS, price_batch, price_with_errors
-from .datagen import DEFAULT_AS_OF, UNIVERSES, generate
+from .curve import load_curve_csv, write_curve_csv
+from .datagen import DEFAULT_AS_OF, UNIVERSES, generate, sample_curve
 from .io import (InputFileError, ResultWriter, Summary, iter_quotes, iter_terms,
                  read_quotes, read_terms, summary, write_json, write_quotes, write_results,
                  write_terms)
@@ -45,6 +46,9 @@ def cmd_run(a) -> int:
     print(f"{'universe':<14}{'bonds':>9}{'ok':>9}{'errors':>8}{'gen s':>8}{'price s':>9}"
           f"{'bonds/s':>11}{'ytm it(mean/max)':>18}")
     report = {"version": __version__, "seed": a.seed, "as_of": str(DEFAULT_AS_OF), "universes": {}}
+    curve = sample_curve(a.seed)
+    write_curve_csv(out / "data" / "curve.csv", curve)
+    curve = load_curve_csv(out / "data" / "curve.csv")   # price off the file, as a user would
     for u, n in sizes.items():
         t0 = time.perf_counter()
         terms, quotes = generate(n, seed=a.seed, universe=u)
@@ -55,7 +59,7 @@ def cmd_run(a) -> int:
         # price from the CSV files, exactly as a user would
         terms, quotes = read_terms(tp), read_quotes(qp)
         t2 = time.perf_counter()
-        res = price_batch(terms, quotes, workers=workers)
+        res = price_batch(terms, quotes, workers=workers, curve=curve)
         t3 = time.perf_counter()
         rp = out / f"results_{u}.csv"
         write_results(rp, res)
@@ -70,7 +74,7 @@ def cmd_run(a) -> int:
     # Determinism self-check: re-price the in-sample file shuffled, single-process.
     terms, quotes = read_terms(out / "data" / "in_sample_terms.csv"), read_quotes(out / "data" / "in_sample_quotes.csv")
     order = sorted(range(len(terms)), key=lambda i: hashlib.sha256(terms[i].bond_id.encode()).hexdigest())
-    res = price_batch([terms[i] for i in order], [quotes[i] for i in order], workers=1)
+    res = price_batch([terms[i] for i in order], [quotes[i] for i in order], workers=1, curve=curve)
     check = out / "determinism_check.csv"
     write_results(check, res)
     lines = lambda p: sorted(p.read_text().splitlines()[1:])  # noqa: E731
@@ -112,6 +116,7 @@ def cmd_price(a) -> int:
     2 = unusable input (missing file / required columns) or bad arguments.
     """
     t0 = time.perf_counter()
+    curve = load_curve_csv(a.curve) if a.curve else None
     terms: dict = {}
     term_errors: dict = {}
     for r in iter_terms(a.terms):
@@ -130,7 +135,7 @@ def cmd_price(a) -> int:
         chunk = []
 
         def flush():
-            res = price_with_errors(chunk, workers=workers)
+            res = price_with_errors(chunk, workers=workers, curve=curve)
             w.write(res)
             summ.update(res)
             chunk.clear()
@@ -170,7 +175,7 @@ def cmd_quote(a) -> int:
     term = from_preset(a.preset, **fields) if a.preset else TermSheet(**fields)
     q = MarketQuote(a.id, settle_date=a.settle, trade_date=a.trade,
                     clean_price=a.price, ytm=a.ytm)
-    res = price_batch([term], [q])
+    res = price_batch([term], [q], curve=load_curve_csv(a.curve) if a.curve else None)
     if res.status[0] != "OK":
         print(json.dumps({"bond_id": a.id, "status": "ERROR", "error": res.error[0]}, indent=2))
         return 1
@@ -181,6 +186,10 @@ def cmd_quote(a) -> int:
         "accrued_amount": str(res.accrued_amount[0]), "ytm_iterations": int(res.iterations[0]),
         **{k: round(float(res.risk[k][0]), 10) for k in RISK_FIELDS},
     }
+    if a.curve:
+        out["z_spread"] = round(float(res.risk["z_spread"][0]), 12)
+        out["curve_dirty_price"] = round(float(res.risk["curve_dirty"][0]), 10)
+        out["curve_dv01"] = round(float(res.risk["curve_dv01"][0]), 10)
     print(json.dumps(out, indent=2))
     return 0
 
@@ -212,6 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--workers", type=int, default=0, help="processes; 0 = auto (results identical)")
     pr.add_argument("--format", choices=["csv", "jsonl"], default="csv")
     pr.add_argument("--chunk", type=int, default=200_000, help="quotes per streamed chunk")
+    pr.add_argument("--curve", help="zero curve CSV (tenor_years,zero_rate): adds Z-spread, curve price, curve DV01")
     pr.set_defaults(fn=cmd_price)
 
     q = sub.add_parser("quote", help="price one bond, print JSON")
@@ -230,6 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--trade")
     q.add_argument("--price", help="clean price per 100 face")
     q.add_argument("--ytm", help="yield as a fraction")
+    q.add_argument("--curve", help="zero curve CSV for Z-spread / curve price")
     q.set_defaults(fn=cmd_quote)
     return p
 

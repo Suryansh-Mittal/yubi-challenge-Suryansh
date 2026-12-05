@@ -21,6 +21,7 @@ from typing import Iterable, Iterator, List, Optional, Sequence
 import numpy as np
 
 from .batch import RISK_FIELDS, BatchResult
+from .pricing import float_to_decimal
 from .models import MarketQuote, TermSheet
 
 __all__ = ["write_terms", "read_terms", "iter_terms", "write_quotes", "read_quotes", "iter_quotes",
@@ -33,7 +34,7 @@ TERM_REQUIRED = ["bond_id", "face", "coupon_rate", "frequency", "issue_date", "m
 QUOTE_REQUIRED = ["bond_id"]
 RESULT_FIELDS = (["bond_id", "settle_date", "quote_type", "status", "ytm", "clean_price",
                   "accrued_interest", "dirty_price", "accrued_amount"] + list(RISK_FIELDS)
-                 + ["ytm_iterations", "error"])
+                 + ["z_spread", "curve_clean_price", "curve_dv01", "ytm_iterations", "error"])
 _NUM = re.compile(r"\d[\d\-.:]*")
 MAX_FIELD = 10_000  # characters; longer cells are rejected, not parsed
 
@@ -194,6 +195,13 @@ def _f(x: float, nd: int) -> str:
     return "0." + "0" * nd if s == "-0." + "0" * nd else s
 
 
+def _curve_clean(res: BatchResult, i: int) -> str:
+    x = float(res.risk["curve_dirty"][i])
+    if not math.isfinite(x) or res.accrued[i] is None:
+        return ""
+    return str(float_to_decimal(x) - res.accrued[i])
+
+
 def results_rows(res: BatchResult):
     for i in range(len(res)):
         ok = res.status[i] == "OK"
@@ -202,6 +210,9 @@ def results_rows(res: BatchResult):
             _f(float(res.ytm[i]), 12) if ok else "",
             _s(res.clean[i]), _s(res.accrued[i]), _s(res.dirty[i]), _s(res.accrued_amount[i]),
             *[_f(float(res.risk[k][i]), 10) if ok else "" for k in RISK_FIELDS],
+            _f(float(res.risk["z_spread"][i]), 12) if ok else "",
+            _curve_clean(res, i) if ok else "",
+            _f(float(res.risk["curve_dv01"][i]), 10) if ok else "",
             str(int(res.iterations[i])), res.error[i],
         ]
 
@@ -215,7 +226,7 @@ def result_records(res: BatchResult):
                 rec[k] = None
             elif k == "ytm_iterations":
                 rec[k] = int(v)
-            elif k == "ytm" or k in RISK_FIELDS:
+            elif k in ("ytm", "z_spread", "curve_dv01") or k in RISK_FIELDS:
                 rec[k] = float(v)
             else:
                 rec[k] = v

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Dict, FrozenSet, Iterable, Tuple
 
 __all__ = [
+    "adjust_array",
     "BusinessCalendar",
     "BusinessDayConvention",
     "adjust",
@@ -107,6 +108,42 @@ def adjust(d: date, convention: str, cal: BusinessCalendar) -> date:
     # MODIFIED_PRECEDING
     p = cal.previous_business_day(d)
     return p if p.month == d.month else cal.next_business_day(d)
+
+
+_NP_ROLL = {
+    BusinessDayConvention.FOLLOWING: "forward",
+    BusinessDayConvention.PRECEDING: "backward",
+    BusinessDayConvention.MODIFIED_FOLLOWING: "modifiedfollowing",
+    BusinessDayConvention.MODIFIED_PRECEDING: "modifiedpreceding",
+}
+_NP_YEARS = (1900, 2200)
+
+
+@lru_cache(maxsize=64)
+def _np_busdaycal(name: str):
+    import numpy as np
+
+    cal = get_calendar(name)
+    mask = [0 if wd in cal.weekend else 1 for wd in range(7)]
+    hol = set(cal.holidays)
+    for rule in cal.rules:
+        for y in range(*_NP_YEARS):
+            hol.update(rule(y))
+    return np.busdaycalendar(weekmask=mask, holidays=sorted(hol))
+
+
+def adjust_array(dates, convention: str, calendar_name: str):
+    """Vectorised :func:`adjust` for a ``datetime64[D]`` array (registered calendars)."""
+    import numpy as np
+
+    conv = BusinessDayConvention.normalize(convention)
+    if conv == BusinessDayConvention.UNADJUSTED:
+        return dates
+    yrs = dates.astype("datetime64[Y]").astype(int) + 1970
+    if len(yrs) and (yrs.min() < _NP_YEARS[0] + 1 or yrs.max() > _NP_YEARS[1] - 2):
+        cal = get_calendar(calendar_name)   # outside the cached window: exact scalar path
+        return np.array([adjust(d, conv, cal) for d in dates.astype(object)], dtype="datetime64[D]")
+    return np.busday_offset(dates, 0, roll=_NP_ROLL[conv], busdaycal=_np_busdaycal(calendar_name.upper()))
 
 
 def load_holidays_csv(path: str | Path) -> FrozenSet[date]:

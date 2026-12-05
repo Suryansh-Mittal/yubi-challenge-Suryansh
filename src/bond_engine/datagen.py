@@ -27,7 +27,7 @@ import numpy as np
 from .models import PRESETS, MarketQuote, TermSheet
 from .schedule import add_months, is_end_of_month
 
-__all__ = ["generate", "UNIVERSES", "DEFAULT_AS_OF"]
+__all__ = ["generate", "sample_curve", "UNIVERSES", "DEFAULT_AS_OF"]
 
 UNIVERSES = ("in_sample", "out_of_sample", "stress")
 DEFAULT_AS_OF = date(2026, 12, 4)
@@ -159,3 +159,12 @@ def generate(n: int, seed: int = 20261206, universe: str = "in_sample",
         else:
             quotes.append(q)
     return terms, quotes
+
+
+def sample_curve(seed: int = 20261206):
+    """Seeded Nelson-Siegel zero curve (continuous compounding) used as sample market data."""
+    from .curve import nelson_siegel_curve
+
+    rng = np.random.default_rng(np.random.PCG64([seed, 99]))
+    return nelson_siegel_curve(b0=float(rng.uniform(0.065, 0.075)), b1=float(rng.uniform(-0.015, 0.0)),
+                               b2=float(rng.uniform(-0.01, 0.02)), lam=float(rng.uniform(1.5, 3.0)))
