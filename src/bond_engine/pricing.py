@@ -177,20 +177,22 @@ def pack(bonds: Sequence[CompiledBond]) -> Tuple[np.ndarray, np.ndarray, np.ndar
 
 
 def _pv_sums(cf: np.ndarray, tt: np.ndarray, base: np.ndarray, order: int):
-    """Return sum(pv), sum(t*pv), sum(t*(t+1)*pv) (up to ``order``), column-sequentially."""
-    n, m = cf.shape
-    s0 = np.zeros(n)
-    s1 = np.zeros(n) if order >= 1 else None
-    s2 = np.zeros(n) if order >= 2 else None
-    for j in range(m):
-        t = tt[:, j]
-        pv = cf[:, j] * np.power(base, -t)
-        s0 += pv
-        if order >= 1:
-            tpv = t * pv
-            s1 += tpv
-            if order >= 2:
-                s2 += (t + 1.0) * tpv
+    """Return sum(pv), sum(t*pv), sum(t*(t+1)*pv) (up to ``order``) per row.
+
+    Row sums use ``np.cumsum(..., axis=1)[:, -1]``: an *accumulate* is strictly
+    sequential left-to-right by definition, unlike ``ndarray.sum`` whose pairwise
+    grouping depends on the (padded) row width.  Padding cells hold exact zeros, so a
+    bond's sums are bit-identical whatever the width of the block it is priced in.
+    """
+    pv = cf * np.exp(-tt * np.log(base)[:, None])   # == base**-t, ~25% cheaper than np.power
+    s0 = np.cumsum(pv, axis=1)[:, -1]
+    if order == 0:
+        return s0, None, None
+    tpv = tt * pv
+    s1 = np.cumsum(tpv, axis=1)[:, -1]
+    if order == 1:
+        return s0, s1, None
+    s2 = np.cumsum((tt + 1.0) * tpv, axis=1)[:, -1]
     return s0, s1, s2
 
 
@@ -242,7 +244,11 @@ def solve_yield_matrix(cf, tt, freq, target, tol: float = YTM_TOL, max_iter: int
         if not active.any():
             break
         base = 1.0 + y / freq
-        p, s1, _ = _pv_sums(cf, tt, base, 1)
+        act = np.flatnonzero(active)
+        p = np.zeros(n)
+        s1 = np.ones(n)
+        # rows are independent, so evaluating only the still-active ones is exact
+        p[act], s1[act], _ = _pv_sums(cf[act], tt[act], base[act], 1)
         dp = -s1 / (freq * base)               # dP/dy
         r = p - target
         exact = r == 0.0

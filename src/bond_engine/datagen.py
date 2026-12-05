@@ -146,6 +146,8 @@ def generate(n: int, seed: int = 20261206, universe: str = "in_sample",
         ytms.append(round(y, 6))
     as_price = rng.random(n) < price_quote_share
     yq = [MarketQuote(t.bond_id, trade_date=as_of, ytm=_dec(y, 6)) for t, y in zip(terms, ytms)]
+    if not as_price.any():
+        return terms, yq
     # price-quoted bonds: clean price implied by the drawn yield, rounded to 4 dp like a screen
     res = price_batch(terms, yq, workers=1)
     quotes: List[MarketQuote] = []
